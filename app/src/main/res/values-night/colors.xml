@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="console_background">#151E28</color>
+    <color name="console_foreground">#EAF2FC</color>
+    <color name="console_accent">#A3C9E8</color>
+</resources>

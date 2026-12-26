@@ -1,0 +1,8 @@
+{
+    "manifestVersion": 1,
+    "id": "personal.dot.sample-checklist",
+    "name": "离线清单",
+    "version": 1,
+    "entry": "index.html",
+    "icon": "icon.svg"
+}

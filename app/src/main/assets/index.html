@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="color-scheme" content="light dark">
+    <title>Dot控制台</title>
+    <link rel="stylesheet" href="home.css">
+    <script defer src="home.js"></script>
+</head>
+<body>
+    <main class="desktop">
+        <header class="masthead">
+            <div class="heading">
+                <h1>Dot控制台</h1>
+                <span id="version" class="version"></span>
+            </div>
+            <div class="masthead-actions">
+                <button data-action="backup">导出备份</button>
+                <button data-action="restore">恢复备份</button>
+                <button class="import primary" data-action="import"><span aria-hidden="true">＋</span> 导入 .destiny</button>
+            </div>
+        </header>
+        <p id="status" class="status" role="status" aria-live="polite" hidden></p>
+        <section aria-labelledby="applications">
+            <div class="section-heading">
+                <div class="section-title">
+                    <h2 id="applications">我的应用</h2>
+                    <output id="count"></output>
+                </div>
+                <div class="section-tools">
+                    <input id="search" type="search" aria-label="按应用名称搜索" placeholder="搜索应用" autocomplete="off">
+                </div>
+            </div>
+            <div id="apps" class="apps"></div>
+        </section>
+    </main>
+    <dialog id="console-dialog" aria-labelledby="dialog-title">
+        <h2 id="dialog-title"></h2>
+        <p></p>
+        <progress class="dialog-progress" aria-label="处理中" hidden></progress>
+        <label class="dialog-option" hidden><input type="checkbox"> 包含用户数据</label>
+        <div class="dialog-actions">
+            <button data-dialog-action="cancel">取消</button>
+            <button data-dialog-action="extra" hidden></button>
+            <button class="primary" data-dialog-action="accept" hidden></button>
+        </div>
+    </dialog>
+</body>
+</html>

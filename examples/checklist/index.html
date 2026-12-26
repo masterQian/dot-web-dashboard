@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>离线清单</title>
+    <link rel="stylesheet" href="style.css">
+    <script defer src="/_dot/storage.js"></script>
+    <script type="module" src="checklist.js"></script>
+</head>
+<body>
+    <main>
+        <h1>离线清单</h1>
+        <p id="progress"></p>
+        <form>
+            <label for="item">新增事项</label>
+            <div class="input-row">
+                <input id="item" maxlength="120" required>
+                <button id="add" disabled>添加</button>
+            </div>
+        </form>
+        <ul id="items"></ul>
+        <p id="status" role="status"></p>
+    </main>
+</body>
+</html>

@@ -1,0 +1,8 @@
+{
+    "manifestVersion": 1,
+    "id": "personal.dot.sample-notes",
+    "name": "示例随手记",
+    "version": 1,
+    "entry": "index.html",
+    "icon": "icon.svg"
+}
