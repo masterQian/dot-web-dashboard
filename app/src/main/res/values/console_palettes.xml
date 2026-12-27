@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="PaletteVioletLight" parent="">
+        <item name="colorPrimary">#65548F</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondaryContainer">#E9DFFF</item>
+        <item name="colorOnSecondaryContainer">#24183F</item>
+        <item name="colorSurface">#FCF8FF</item>
+        <item name="colorSurfaceContainer">#F1EAF9</item>
+        <item name="colorOnSurface">#1D1A23</item>
+        <item name="colorOutline">#766C80</item>
+        <item name="android:colorBackground">#FCF8FF</item>
+    </style>
+    <style name="PaletteVioletDark" parent="">
+        <item name="colorPrimary">#D0BDF9</item>
+        <item name="colorOnPrimary">#36265D</item>
+        <item name="colorSecondaryContainer">#49396B</item>
+        <item name="colorOnSecondaryContainer">#F0E5FF</item>
+        <item name="colorSurface">#17131F</item>
+        <item name="colorSurfaceContainer">#251F30</item>
+        <item name="colorOnSurface">#EAE1EF</item>
+        <item name="colorOutline">#9B8DA8</item>
+        <item name="android:colorBackground">#17131F</item>
+    </style>
+    <style name="PaletteBlueLight" parent="">
+        <item name="colorPrimary">#365AA3</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondaryContainer">#DCE6FF</item>
+        <item name="colorOnSecondaryContainer">#172C55</item>
+        <item name="colorSurface">#F8F9FF</item>
+        <item name="colorSurfaceContainer">#EAEFFD</item>
+        <item name="colorOnSurface">#1A1D27</item>
+        <item name="colorOutline">#6D768B</item>
+        <item name="android:colorBackground">#F8F9FF</item>
+    </style>
+    <style name="PaletteBlueDark" parent="">
+        <item name="colorPrimary">#AFC6FF</item>
+        <item name="colorOnPrimary">#163473</item>
+        <item name="colorSecondaryContainer">#293F70</item>
+        <item name="colorOnSecondaryContainer">#DFE8FF</item>
+        <item name="colorSurface">#111724</item>
+        <item name="colorSurfaceContainer">#1B2538</item>
+        <item name="colorOnSurface">#E4E9F9</item>
+        <item name="colorOutline">#909BB3</item>
+        <item name="android:colorBackground">#111724</item>
+    </style>
+    <style name="PaletteGreenLight" parent="">
+        <item name="colorPrimary">#226B58</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondaryContainer">#CAECDD</item>
+        <item name="colorOnSecondaryContainer">#13372C</item>
+        <item name="colorSurface">#F5FBF7</item>
+        <item name="colorSurfaceContainer">#E7F2EC</item>
+        <item name="colorOnSurface">#172520</item>
+        <item name="colorOutline">#687D73</item>
+        <item name="android:colorBackground">#F5FBF7</item>
+    </style>
+    <style name="PaletteGreenDark" parent="">
+        <item name="colorPrimary">#9EDBC5</item>
+        <item name="colorOnPrimary">#0D382B</item>
+        <item name="colorSecondaryContainer">#214B3D</item>
+        <item name="colorOnSecondaryContainer">#D4F5E8</item>
+        <item name="colorSurface">#101B17</item>
+        <item name="colorSurfaceContainer">#1A2923</item>
+        <item name="colorOnSurface">#DFEEE6</item>
+        <item name="colorOutline">#839B90</item>
+        <item name="android:colorBackground">#101B17</item>
+    </style>
+    <style name="PaletteRoseLight" parent="">
+        <item name="colorPrimary">#934C71</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondaryContainer">#FADDEC</item>
+        <item name="colorOnSecondaryContainer">#3E1B30</item>
+        <item name="colorSurface">#FFF7FA</item>
+        <item name="colorSurfaceContainer">#F9EAF1</item>
+        <item name="colorOnSurface">#2A1921</item>
+        <item name="colorOutline">#886D7C</item>
+        <item name="android:colorBackground">#FFF7FA</item>
+    </style>
+    <style name="PaletteRoseDark" parent="">
+        <item name="colorPrimary">#F2B3D4</item>
+        <item name="colorOnPrimary">#542640</item>
+        <item name="colorSecondaryContainer">#623751</item>
+        <item name="colorOnSecondaryContainer">#FEE4F3</item>
+        <item name="colorSurface">#21151C</item>
+        <item name="colorSurfaceContainer">#30212B</item>
+        <item name="colorOnSurface">#F3E3EC</item>
+        <item name="colorOutline">#AE8E9F</item>
+        <item name="android:colorBackground">#21151C</item>
+    </style>
+</resources>

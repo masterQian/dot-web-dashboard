@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>联网与导出测试</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="/_dot/storage.js" defer></script>
+    <script src="check.js" defer></script>
+</head>
+<body>
+    <main>
+        <h1>联网与导出测试</h1>
+        <p id="support"></p>
+        <div class="grid">
+            <section aria-labelledby="media-heading">
+                <h2 id="media-heading">Canvas 和视频</h2>
+                <div class="previews">
+                    <canvas id="canvas" width="320" height="180" aria-label="Canvas 录制画面"></canvas>
+                    <video id="preview" controls playsinline aria-label="录制后的视频预览" hidden></video>
+                </div>
+                <div class="actions">
+                    <button data-action="png">保存 PNG</button>
+                    <button data-action="record">开始录制 WebM</button>
+                    <button data-action="webm" disabled>保存 WebM</button>
+                    <button data-action="convert" disabled>转码并保存 MP4</button>
+                    <button data-action="existing">保存现成 MP4</button>
+                </div>
+            </section>
+            <section aria-labelledby="file-heading">
+                <h2 id="file-heading">文件保存</h2>
+                <p>系统保存对话框里可以确认保存或返回取消，结果显示在下方。</p>
+                <div class="actions">
+                    <button data-action="pdf">PDF 另存为</button>
+                    <button data-action="csv">保存 CSV</button>
+                    <button data-action="binary">保存 600 KB 分块文件</button>
+                    <button data-action="failure">测试无效 WebM 转码</button>
+                </div>
+            </section>
+            <section aria-labelledby="network-heading">
+                <h2 id="network-heading">HTTP 和 HTTPS</h2>
+                <label for="http">HTTP 测试服务</label>
+                <input id="http" type="url" value="http://127.0.0.1:49232/" spellcheck="false">
+                <label for="https">HTTPS 网页</label>
+                <input id="https" type="url" value="https://example.com/" spellcheck="false">
+                <div class="actions">
+                    <button data-action="http">测试 HTTP</button>
+                    <button data-action="https">测试 HTTPS</button>
+                    <button data-action="download">下载 HTTP 附件</button>
+                </div>
+                <p>HTTP 下载结果会由控制台提示，可在平板的下载目录查看对应 CSV。</p>
+            </section>
+            <section aria-labelledby="results-heading">
+                <h2 id="results-heading">操作结果</h2>
+                <ol id="results" aria-live="polite"></ol>
+            </section>
+        </div>
+    </main>
+</body>
+</html>

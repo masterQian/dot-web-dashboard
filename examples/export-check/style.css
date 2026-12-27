@@ -1,0 +1,34 @@
+:root {
+    font-family: system-ui, sans-serif;
+    color-scheme: light dark;
+    background: Canvas;
+    color: CanvasText;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; }
+main { max-width: 70rem; margin: auto; padding: 16px; }
+h1 { margin: 0; font-size: clamp(24px, 4vw, 32px); }
+h2 { margin: 0 0 12px; font-size: 18px; }
+p { margin: 8px 0 12px; }
+
+.grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr));
+    gap: 12px;
+}
+
+section {
+    padding: 14px;
+    border: 1px solid color-mix(in srgb, CanvasText 22%, Canvas);
+    border-radius: 12px;
+}
+
+.previews { display: flex; margin-bottom: 12px; gap: 8px; flex-wrap: wrap; }
+canvas, video { width: min(100%, 260px); aspect-ratio: 16 / 9; background: #214c60; border-radius: 8px; }
+.actions { display: flex; flex-wrap: wrap; gap: 6px; }
+label { display: block; margin: 8px 0 4px; }
+button, input { min-height: 44px; border-radius: 8px; padding: 0 10px; font: inherit; }
+input { display: block; width: 100%; margin-bottom: 8px; }
+ol { display: grid; gap: 8px; margin: 0; padding-inline-start: 24px; overflow-wrap: anywhere; }

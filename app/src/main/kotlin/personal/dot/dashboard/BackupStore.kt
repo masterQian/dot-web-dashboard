@@ -8,11 +8,13 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipException
 import java.util.zip.ZipOutputStream
 
 internal class BackupStore(private val packages: PackageStore, private val data: DataStore, private val cache: File) {
     fun write(output: OutputStream, id: String?, includeData: Boolean) {
         val apps = if (id == null) packages.list() else listOf(packages.get(id) ?: throw IOException("应用未安装"))
+        if (id != null && apps.single().builtIn) throw IOException("内置应用随控制台提供。")
         if (id != null && !includeData) {
             packages.writeZip(apps.single(), output)
             return
@@ -28,7 +30,7 @@ internal class BackupStore(private val packages: PackageStore, private val data:
             zip.closeEntry()
             val temporary = File.createTempFile("dot-export-", ".zip", cache)
             try {
-                for (app in apps) {
+                for (app in apps.filterNot(AppPackage::builtIn)) {
                     temporary.outputStream().use { packages.writeZip(app, it) }
                     val entry = ZipEntry("apps/" + app.id + ".zip")
                     entry.method = ZipEntry.STORED
@@ -55,12 +57,23 @@ internal class BackupStore(private val packages: PackageStore, private val data:
     }
 
     fun inspect(input: InputStream, allowLegacyData: Boolean): Import {
+        val source = input.buffered()
+        source.mark(4)
+        val first = source.read()
+        val second = source.read()
+        val third = source.read()
+        val fourth = source.read()
+        source.reset()
+        val legacy = allowLegacyData && first == '{'.code
+        val zip = first == 'P'.code && second == 'K'.code &&
+            (third == 3 && fourth == 4 || third == 5 && fourth == 6)
+        if (!legacy && !zip) {
+            throw IOException("文件不是有效的 Dot 网页应用包或备份。")
+        }
+        if (legacy) return Restore(emptyList(), data.readBackup(source))
         val temporary = File.createTempFile("dot-import-", ".zip", cache)
         try {
-            temporary.outputStream().use { Formats.copy(input, it, 8L * 1024 * Formats.MIB) }
-            if (allowLegacyData && temporary.inputStream().use { it.read() } == '{'.code) {
-                return Restore(emptyList(), temporary.inputStream().use(data::readBackup))
-            }
+            temporary.outputStream().use { Formats.copy(source, it, 8L * 1024 * Formats.MIB) }
             ZipFile(temporary).use { zip ->
                 if (zip.getEntry(MANIFEST) != null && zip.getEntry(Formats.MANIFEST) == null) {
                     return inspectBackup(zip)
@@ -68,6 +81,9 @@ internal class BackupStore(private val packages: PackageStore, private val data:
             }
             if (temporary.length() > 128L * Formats.MIB) throw IOException("网页应用包超过大小限制")
             return Install(temporary.inputStream().use(packages::prepare))
+        }
+        catch (e: ZipException) {
+            throw IOException("文件不是有效的 Dot 网页应用包或备份。", e)
         }
         finally {
             temporary.delete()

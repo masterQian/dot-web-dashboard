@@ -14,8 +14,8 @@ android {
         applicationId = "personal.dot.dashboard"
         minSdk = 29
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 6
+        versionName = "1.0.5"
     }
 
     compileOptions {
@@ -26,6 +26,10 @@ android {
 
 dependencies {
     implementation("androidx.webkit:webkit:1.19.0-alpha04")
+    implementation("androidx.media3:media3-transformer:1.11.2")
+    implementation("com.caverock:androidsvg-aar:1.4")
+    implementation("com.google.android.material:material:1.14.0-rc01")
+    implementation("androidx.recyclerview:recyclerview:1.4.0")
 }
 
 

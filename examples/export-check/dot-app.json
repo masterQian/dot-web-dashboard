@@ -1,0 +1,8 @@
+{
+    "manifestVersion": 1,
+    "id": "personal.dot.export-test",
+    "name": "联网与导出测试",
+    "version": 1,
+    "entry": "index.html",
+    "icon": "icon.svg"
+}

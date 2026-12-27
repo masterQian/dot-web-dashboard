@@ -2,23 +2,24 @@ package personal.dot.dashboard
 
 import android.app.Activity
 import android.content.Intent
-import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.view.Gravity
 import android.view.View
-import android.view.WindowInsets
 import android.view.WindowManager
 import android.webkit.WebView
-import android.widget.ImageButton
-import android.widget.ImageView
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.Toast
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.JavaScriptReplyProxy
+import com.google.android.material.R as MaterialR
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -32,10 +33,14 @@ class MainActivity : Activity() {
     private lateinit var packages: PackageStore
     private lateinit var data: DataStore
     private lateinit var backups: BackupStore
+    private lateinit var webDownloads: WebDownloads
+    private lateinit var builtIns: BuiltInApps
+    private lateinit var consoleTheme: ConsoleTheme
+    private lateinit var dialogs: ConsoleDialogs
     private lateinit var content: FrameLayout
     private lateinit var bar: LinearLayout
     private lateinit var tabStrip: BrowserTabs
-    private lateinit var homeView: WebView
+    private lateinit var homeView: DashboardPage
     private lateinit var runningDir: File
     private val tabs = ArrayList<Tab>()
     private var tabLoading = false
@@ -43,18 +48,18 @@ class MainActivity : Activity() {
     private var requestedTab: Tab? = null
     private var activeTab: Tab? = null
 
-    private val currentView: WebView get() = activeTab?.web?.view ?: homeView
+    private val currentView: View get() = activeTab?.page ?: homeView
     private val currentApp: AppPackage? get() = activeTab?.app
     @Volatile
     private var catalog = emptyList<AppPackage>()
     private var busy = false
-    private var status = ""
-    private var statusError = false
     private val imports = ArrayDeque<Incoming>()
     private var pendingImport: BackupStore.Import? = null
     private var modal: JSONObject? = null
     private var modalAction: ((String, Boolean) -> Unit)? = null
     private var modalSerial = 0
+    private var modalIcon: Bitmap? = null
+    private var websiteProbe: WebsiteProbe? = null
     private var exportId: String? = null
     private var exportData = true
     private var pickerOpen = false
@@ -62,12 +67,19 @@ class MainActivity : Activity() {
     private var order = emptyList<String>()
 
     override fun onCreate(state: Bundle?) {
+        consoleTheme = ConsoleTheme(this, getPreferences(MODE_PRIVATE))
+        consoleTheme.apply()
         super.onCreate(state)
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
-        packages = PackageStore(filesDir)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        builtIns = BuiltInApps(this, getPreferences(MODE_PRIVATE), consoleTheme)
+        dialogs = ConsoleDialogs(this, consoleTheme.dark, { id -> catalog.firstOrNull { it.id == id } }, ::respondToModal)
+        packages = PackageStore(filesDir, builtIns.entries)
         data = DataStore(filesDir)
         backups = BackupStore(packages, data, cacheDir)
+        webDownloads = WebDownloads(this, { view -> !pickerOpen && view === currentView },
+            { text -> if (currentApp != null) toast(text) },
+            state?.getBoolean("webExportPickerOpen") ?: false)
         exportId = state?.getString("exportId")
         exportData = state?.getBoolean("exportData", true) ?: true
         pickerOpen = state?.getBoolean("pickerOpen") ?: false
@@ -76,7 +88,7 @@ class MainActivity : Activity() {
         val saved = JSONArray(getPreferences(MODE_PRIVATE).getString("appOrder", "[]"))
         order = List(saved.length()) { saved.optString(it) }
         runningDir = File(File(filesDir, "running"), UUID.randomUUID().toString())
-        readTabs()
+        if (state != null || builtIns.restoreTabs) readTabs()
         buildLayout()
         applyBars()
         initializeHome()
@@ -96,29 +108,36 @@ class MainActivity : Activity() {
         state.putString("exportId", exportId)
         state.putBoolean("exportData", exportData)
         state.putBoolean("pickerOpen", pickerOpen)
+        state.putBoolean("webExportPickerOpen", webDownloads.pickerOpen)
         state.putBoolean("importLinkPending", importLinkPending)
         super.onSaveInstanceState(state)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        applyBars()
-        (content.parent as View).apply {
-            setBackgroundColor(chromeColor())
-            requestApplyInsets()
+        if (consoleTheme.followsNewConfiguration(newConfig)) {
+            recreate()
+            return
         }
+        applyBars()
+        (content.parent as View).requestApplyInsets()
         renderTabs()
-        (bar.getChildAt(0) as ImageButton).imageTintList = ColorStateList.valueOf(getColor(R.color.console_foreground))
-        homeView.setBackgroundColor(chromeColor())
-        tabs.forEach { it.web?.view?.setBackgroundColor(chromeColor()) }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyBars()
     }
 
     override fun onDestroy() {
+        websiteProbe?.close()
+        dialogs.close()
+        webDownloads.close()
         pendingImport?.let { preview -> io.execute(preview::close) }
         pendingImport = null
         for (tab in tabs) {
             tab.closed = true
-            tab.web?.view?.let(::disposeView)
+            tab.page?.let(::disposeView)
         }
         disposeView(homeView)
         io.execute { runningDir.deleteRecursively() }
@@ -128,53 +147,39 @@ class MainActivity : Activity() {
     @Deprecated("Handled through the Activity back callback on supported versions.")
     override fun onBackPressed() {
         if (currentApp != null) {
-            if (currentView.canGoBack()) currentView.goBack() else selectTab(null)
+            val web = currentView as? WebView
+            if (web?.canGoBack() == true) web.goBack() else selectTab(null)
         }
         else if (modal != null) respondToModal(modal?.optInt("token") ?: 0, "cancel", false)
         else if (!busy) super.onBackPressed()
     }
 
     private fun applyBars() {
-        val night = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
-        if (Build.VERSION.SDK_INT >= 30) {
-            val flags = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-            window.decorView.windowInsetsController?.setSystemBarsAppearance(if (night) 0 else flags, flags)
-        }
-        else {
-            window.statusBarColor = chromeColor()
-            window.navigationBarColor = chromeColor()
-        }
+        immersive(window, consoleTheme.dark)
     }
 
-    private fun chromeColor(): Int = getColor(R.color.console_background)
+    private fun chromeColor(): Int = role(MaterialR.attr.colorSurface)
 
     private fun buildLayout() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(chromeColor())
         }
-        if (Build.VERSION.SDK_INT >= 30) {
-            root.setOnApplyWindowInsetsListener { view, insets ->
-                val system = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                val keyboard = insets.getInsets(WindowInsets.Type.ime())
-                view.setPadding(system.left, system.top, system.right, maxOf(system.bottom, keyboard.bottom))
-                WindowInsets.CONSUMED
-            }
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            val keyboard = insets.getInsets(WindowInsetsCompat.Type.ime())
+            view.setPadding(cutout.left, cutout.top, cutout.right, maxOf(cutout.bottom, keyboard.bottom))
+            WindowInsetsCompat.CONSUMED
         }
         bar = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(52)
+            setBackgroundColor(role(MaterialR.attr.colorSurfaceContainer))
         }
-        val home = ImageButton(this, null, android.R.attr.borderlessButtonStyle).apply {
-            setImageResource(R.drawable.ic_toolbar_back)
-            imageTintList = ColorStateList.valueOf(getColor(R.color.console_foreground))
-            scaleType = ImageView.ScaleType.CENTER
-            contentDescription = "返回控制台"
-            tooltipText = contentDescription
+        val home = iconButton(R.drawable.ic_toolbar_back, "返回控制台").apply {
             setOnClickListener { selectTab(null) }
         }
-        tabStrip = BrowserTabs(this, ::selectById, ::closeTab, ::moveTab)
+        tabStrip = BrowserTabs(this, ::selectById, ::closeTab, ::reorderTabs)
         bar.addView(home, LinearLayout.LayoutParams(dp(48), dp(52)))
         bar.addView(tabStrip, LinearLayout.LayoutParams(0, dp(52), 1f))
         bar.visibility = View.GONE
@@ -186,7 +191,12 @@ class MainActivity : Activity() {
     }
 
     private fun initializeHome() {
-        createHome()
+        val version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+        homeView = DashboardPage(this, version, ::homeAction, ::openApp, { id ->
+            if (!busy && modal == null) catalog.firstOrNull { it.id == id }?.let(::appMenu)
+        }, ::reorderApps)
+        attachPage(homeView)
+        homeView.resetSearchFocus()
         runIo({
             if (!runningRootPrepared) {
                 File(filesDir, "running").deleteRecursively()
@@ -200,17 +210,6 @@ class MainActivity : Activity() {
             pushCatalog()
             loadNextTab()
         }
-    }
-
-    private fun createHome() {
-        val local = OfflineWeb(this, null, { catalog }, ::homeMessage, {
-            disposeView(homeView)
-            createHome()
-        })
-        homeView = local.view
-        attachPage(homeView)
-        if (activeTab == null) activatePage(homeView) else hidePage(homeView)
-        local.start()
     }
 
     private fun readTabs() {
@@ -236,12 +235,12 @@ class MainActivity : Activity() {
     }
 
     private fun openApp(id: String) {
-        if (busy || catalog.none { it.id == id }) return
+        if (busy || modal != null || catalog.none { it.id == id }) return
         val tab = tabs.firstOrNull { it.id == id } ?: Tab(id).also {
             tabs.add(it)
             saveTabs()
         }
-        if (tab.web != null) selectTab(tab)
+        if (tab.page != null) selectTab(tab)
         else {
             requestedTab = tab
             loadNextTab()
@@ -250,68 +249,80 @@ class MainActivity : Activity() {
 
     private fun loadNextTab() {
         if (!libraryReady || tabLoading || busy || isDestroyed) return
-        val tab = requestedTab?.takeIf { it.web == null } ?: tabs.firstOrNull { it.web == null } ?: return
+        val tab = requestedTab?.takeIf { it.page == null } ?: tabs.firstOrNull { it.page == null } ?: return
         tabLoading = true
         runIo({
-            packages.get(tab.id)?.let { packages.copyForTab(it, File(runningDir, UUID.randomUUID().toString())) }
+            packages.get(tab.id)?.let { app ->
+                if (app.builtIn) app else packages.copyForTab(app, File(runningDir, UUID.randomUUID().toString()))
+            }
         }, { error ->
             tabLoading = false
             if (!tab.closed) {
                 closeTab(tab.id)
-                updateStatus("无法打开网页应用。 " + error, true)
+                operationFailed("无法打开应用。 " + error)
             }
             loadNextTab()
         }, { app -> app?.root?.deleteRecursively() }) { app ->
             tabLoading = false
             if (app == null || tab.closed) {
-                if (app != null) io.execute { app.root.deleteRecursively() }
+                app?.root?.let { root -> io.execute { root.deleteRecursively() } }
                 if (!tab.closed) closeTab(tab.id)
                 loadNextTab()
                 return@runIo
             }
             tab.app = app
-            val local = OfflineWeb(this, app, { emptyList() }, { text, reply -> storageMessage(tab, text, reply) }, {
+            if (app.builtIn) {
+                showTabPage(tab, builtIns.createPage(app.id))
+                loadNextTab()
+                return@runIo
+            }
+            val local = OfflineWeb(this, app, { text, reply -> storageMessage(tab, text, reply) }, {
                 if (!tab.closed) {
                     closeTab(tab.id)
-                    updateStatus("「" + app.name + "」的网页渲染进程已退出。", true)
+                    operationFailed("「" + app.name + "」的网页渲染进程已退出。")
                 }
             }, { url ->
                 if (!tab.closed && tab.route != url) {
                     tab.route = url
                     saveTabs()
                 }
-            })
-            tab.web = local
-            attachPage(local.view)
-            hidePage(local.view)
-            if (requestedTab === tab && !busy && modal == null) selectTab(tab)
-            else {
-                renderTabs()
-                pushCatalog()
-            }
+            }, webDownloads, { toast("当前页面的下载未能由控制台接管。") })
+            showTabPage(tab, local.view)
             local.start(tab.route)
             loadNextTab()
         }
     }
 
-    private fun attachPage(view: WebView) {
+    private fun showTabPage(tab: Tab, view: View) {
+        tab.page = view
+        attachPage(view)
+        hidePage(view)
+        if (requestedTab === tab && !busy && modal == null) selectTab(tab)
+        else {
+            renderTabs()
+            pushCatalog()
+        }
+    }
+
+    private fun attachPage(view: View) {
         content.addView(view, FrameLayout.LayoutParams(-1, -1))
     }
 
-    private fun hidePage(view: WebView) {
+    private fun hidePage(view: View) {
         view.clearFocus()
         view.visibility = View.INVISIBLE
         view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
     }
 
-    private fun activatePage(view: WebView) {
+    private fun activatePage(view: View) {
         view.bringToFront()
         view.visibility = View.VISIBLE
         view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        if (view === homeView) homeView.resetSearchFocus()
     }
 
     private fun selectById(id: String) {
-        tabs.firstOrNull { it.id == id && it.web != null }?.let(::selectTab)
+        tabs.firstOrNull { it.id == id && it.page != null }?.let(::selectTab)
     }
 
     private fun selectTab(tab: Tab?) {
@@ -330,12 +341,13 @@ class MainActivity : Activity() {
         if (bar.visibility == View.VISIBLE) tabStrip.render(tabs.mapNotNull(Tab::app), activeTab?.id)
     }
 
-    private fun moveTab(id: String, target: String) {
-        val from = tabs.indexOfFirst { it.id == id }
-        val to = tabs.indexOfFirst { it.id == target }
-        if (from < 0 || to < 0 || from == to) return
-        val tab = tabs.removeAt(from)
-        tabs.add(to, tab)
+    private fun reorderTabs(ids: List<String>) {
+        val visible = tabs.filter { it.page != null }.associateBy(Tab::id)
+        if (ids.size != visible.size || ids.toSet() != visible.keys) return
+        val moved = ids.iterator()
+        for (index in tabs.indices) {
+            if (tabs[index].id in visible) tabs[index] = visible.getValue(moved.next())
+        }
         saveTabs()
         renderTabs()
     }
@@ -345,8 +357,8 @@ class MainActivity : Activity() {
         if (index < 0) return
         val tab = tabs.removeAt(index)
         if (activeTab === tab) {
-            val replacement = tabs.drop(index).firstOrNull { it.web != null }
-                ?: tabs.take(index).lastOrNull { it.web != null }
+            val replacement = tabs.drop(index).firstOrNull { it.page != null }
+                ?: tabs.take(index).lastOrNull { it.page != null }
             selectTab(replacement)
         }
         stopTab(tab)
@@ -376,69 +388,45 @@ class MainActivity : Activity() {
     private fun stopTab(tab: Tab) {
         tab.closed = true
         if (requestedTab === tab) requestedTab = null
-        tab.web?.view?.let(::disposeView)
+        tab.page?.let(::disposeView)
         tab.app?.root?.let { root -> io.execute { root.deleteRecursively() } }
     }
 
-    private fun disposeView(view: WebView) {
+    private fun disposeView(view: View) {
+        if (view is WebView) webDownloads.detach(view)
         content.removeView(view)
-        view.destroy()
+        if (view is WebView) view.destroy()
     }
 
     private class Tab(val id: String, var route: String? = null) {
         var app: AppPackage? = null
-        var web: OfflineWeb? = null
+        var page: View? = null
         @Volatile var closed = false
     }
 
-    private fun homeMessage(text: String, reply: JavaScriptReplyProxy) {
-        val request = try {
-            if (text.length > 512 * 1024) throw IOException("无效控制台操作")
-            Formats.json(text.toByteArray())
-        }
-        catch (_: Exception) {
-            return
-        }
-        val method = request.optString("method")
-        if (method == "catalog") {
-            reply.postMessage(homeModel().toString())
-            return
-        }
-        if (method == "dialog") {
-            respondToModal(request.optInt("token"), request.optString("action"), request.optBoolean("checked"))
-            return
-        }
+    private fun homeAction(method: String) {
         if (busy || modal != null) return
         when (method) {
-            "open" -> request.optString("id").takeIf { it.isNotEmpty() }?.let(::openApp)
-            "import" -> chooseImport(false)
+            "import" -> chooseImport(ImportSource.LOCAL)
+            "link" -> showLinkDialog()
             "backup" -> chooseExport(null)
-            "restore" -> chooseImport(true)
-            "menu" -> catalog.firstOrNull { it.id == request.optString("id") }?.let(::appMenu)
-            "order" -> {
-                val ids = request.optJSONArray("ids") ?: return
-                val next = List(ids.length()) { ids.optString(it) }
-                val installed = catalog.map(AppPackage::id).toSet()
-                if (next.size == installed.size && next.toSet() == installed) {
-                    order = next
-                    getPreferences(MODE_PRIVATE).edit().putString("appOrder", JSONArray(order).toString()).apply()
-                    pushCatalog()
-                }
-            }
+            "restore" -> chooseImport(ImportSource.RESTORE)
         }
     }
 
-    private fun homeModel(): JSONObject {
-        val positions = order.withIndex().associate { it.value to it.index }
-        val entries = JSONArray()
-        catalog.sortedBy { positions[it.id] ?: Int.MAX_VALUE }.forEach { app -> entries.put(app.summary().put("running", tabs.any { it.id == app.id && it.web != null })) }
-        return JSONObject().put("apps", entries).put("status", status).put("error", statusError)
-            .put("busy", busy).put("modal", modal ?: JSONObject.NULL)
-            .put("version", packageManager.getPackageInfo(packageName, 0).versionName.orEmpty())
+    private fun reorderApps(ids: List<String>) {
+        val installed = catalog.map(AppPackage::id).toSet()
+        if (busy || modal != null || ids.size != installed.size || ids.toSet() != installed) return
+        order = ids
+        getPreferences(MODE_PRIVATE).edit().putString("appOrder", JSONArray(order).toString()).apply()
+        pushCatalog()
     }
 
     private fun pushCatalog() {
-        homeView.evaluateJavascript("window.dotHomeRender?.(" + homeModel() + ")", null)
+        val positions = order.withIndex().associate { it.value to it.index }
+        homeView.render(catalog.sortedBy { positions[it.id] ?: Int.MAX_VALUE },
+            tabs.filter { it.page != null }.map(Tab::id).toSet(), busy || modal != null)
+        dialogs.render(modal, modalIcon)
     }
 
     private fun storageMessage(tab: Tab, text: String, reply: JavaScriptReplyProxy) {
@@ -472,7 +460,7 @@ class MainActivity : Activity() {
             importLinkPending = true
             nextImport()
         }
-        else sharedFile(intent)?.let { enqueue(it, mimeType = intent.type) }
+        else sharedFile(intent)?.let { enqueue(it, ImportSource.EXTERNAL) }
     }
 
     private fun sharedFile(intent: Intent): Uri? {
@@ -491,9 +479,59 @@ class MainActivity : Activity() {
         return uri?.takeIf { it.scheme == "content" }
     }
 
-    private fun chooseImport(restore: Boolean) {
+    private fun chooseImport(source: ImportSource) {
         launchPicker(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),
-            if (restore) RESTORE_REQUEST else IMPORT_REQUEST)
+            when (source) {
+                ImportSource.LOCAL -> IMPORT_REQUEST
+                ImportSource.EXTERNAL -> EXTERNAL_IMPORT_REQUEST
+                ImportSource.RESTORE -> RESTORE_REQUEST
+            })
+    }
+
+    private fun showLinkDialog(input: String = "", error: String? = null) {
+        showModal("导入网页", "", "检测网页", urlInput = input, inputError = error)
+    }
+
+    private fun probeWebsite(input: String) {
+        val url = try {
+            AppPackage.website(input)
+        } catch (error: IOException) {
+            showLinkDialog(input.take(4096), error.message)
+            return
+        }
+        progress("正在检测网页…")
+        val probe = WebsiteProbe(this, url) { result ->
+            websiteProbe = null
+            if (!isDestroyed) {
+                busy = false
+                result.fold({ website ->
+                    val existing = catalog.firstOrNull { it.link == website.url }
+                    val details = website.url + "\n\n包名  " + (existing?.id ?: AppPackage.linkId(website.url))
+                    val pwa = website.pwa
+                    val preview = if (pwa == null) details else "检测到 PWA\n启动地址  " + pwa.start +
+                        "\n包名  " + AppPackage.pwaPackageId(pwa.id)
+                    showModal(pwa?.title ?: website.title, preview, if (pwa == null) "导入" else "添加为 PWA",
+                        extra = if (pwa != null) "作为网页链接" else null, previewIcon = pwa?.icon ?: website.icon) { action, _ ->
+                        if (action == "accept") addWebsite(website, pwa != null)
+                        if (action == "extra" && pwa != null) addWebsite(website, false)
+                    }
+                }, { error -> showLinkDialog(url, error.message) })
+            }
+        }
+        websiteProbe = probe
+        probe.start()
+    }
+
+    private fun addWebsite(website: WebsiteInfo, asPwa: Boolean) {
+        progress("正在导入网页…")
+        runIo({
+            val saved = assets.open("website-link.svg").use { packages.addLink(website, it, data, asPwa) }
+            saved.id to packages.list()
+        }, ::operationFailed) { (id, apps) ->
+            suspendTabs(setOf(id))
+            catalog = apps
+            finishOperation()
+        }
     }
 
     private fun chooseExport(app: AppPackage?) {
@@ -507,8 +545,12 @@ class MainActivity : Activity() {
     private fun confirmExport(uri: Uri) {
         val app = exportId?.let { id -> catalog.firstOrNull { it.id == id } }
         val label = if (app == null) "确认导出全部应用" else "确认导出「" + app.name + "」"
-        val message = if (app == null) "备份包含所有已安装应用的文件资源和通过 DotStorage 保存的用户数据。"
-            else "备份包含此应用的完整文件资源。"
+        val message = when {
+            app == null -> "备份包含已导入的应用包、网页链接和通过 DotStorage 保存的用户数据。"
+            app.pwaId != null -> "备份包含 PWA 条目的启动地址和应用信息。"
+            app.link != null -> "备份包含网页链接。打开网页仍需联网。"
+            else -> "备份包含此应用的完整文件资源。"
+        }
         showModal(label, message, "导出", checkbox = exportId != null) { action, checked ->
             if (action == "accept") {
                 exportData = exportId == null || checked
@@ -518,7 +560,11 @@ class MainActivity : Activity() {
     }
 
     private fun appMenu(app: AppPackage) {
-        showModal(app.name, "版本 " + app.version, "导出", extra = "删除") { action, _ ->
+        if (app.builtIn) {
+            showModal(app.name, "", packageInfo = app.details())
+            return
+        }
+        showModal(app.name, "", "导出", extra = "删除", packageInfo = app.details()) { action, _ ->
             when (action) {
                 "accept" -> chooseExport(app)
                 "extra" -> showModal("删除「" + app.name + "」", "该应用的标签页会关闭，应用文件和通过 DotStorage 保存的用户数据将被删除。", "删除", destructive = true) { confirm, _ ->
@@ -547,22 +593,30 @@ class MainActivity : Activity() {
         checkbox: Boolean = false,
         destructive: Boolean = false,
         extra: String? = null,
-        cancel: String = "取消",
+        packageInfo: JSONObject? = null,
+        urlInput: String? = null,
+        inputError: String? = null,
+        previewIcon: Bitmap? = null,
         action: (String, Boolean) -> Unit = { _, _ -> }
     ) {
         modal = JSONObject().put("token", ++modalSerial).put("heading", heading).put("detail", detail)
-            .put("accept", accept).put("extra", extra).put("checkbox", checkbox).put("cancel", cancel)
-            .put("destructive", destructive)
+            .put("accept", accept).put("extra", extra).put("checkbox", checkbox)
+            .put("destructive", destructive).put("packageInfo", packageInfo)
+            .put("urlInput", urlInput).put("inputError", inputError)
         modalAction = action
+        modalIcon = previewIcon
         pushCatalog()
     }
 
-    private fun respondToModal(token: Int, action: String, checked: Boolean) {
-        if (modal?.optInt("token") != token) return
+    private fun respondToModal(token: Int, action: String, checked: Boolean, input: String = "") {
+        val selected = modal ?: return
+        if (selected.optInt("token") != token) return
         val callback = modalAction ?: return
         modal = null
         modalAction = null
-        callback(action, checked)
+        modalIcon = null
+        if (action == "accept" && selected.has("urlInput")) probeWebsite(input)
+        else callback(action, checked)
         pushCatalog()
         nextImport()
         loadNextTab()
@@ -570,14 +624,15 @@ class MainActivity : Activity() {
 
     private fun progress(heading: String) {
         busy = true
-        updateStatus("", false)
         modal = JSONObject().put("token", ++modalSerial).put("heading", heading).put("progress", true)
         modalAction = null
+        modalIcon = null
         pushCatalog()
     }
 
     private fun launchPicker(intent: Intent, code: Int) {
         try {
+            if (currentView === homeView) homeView.resetSearchFocus()
             requestedTab = null
             pickerOpen = true
             busy = true
@@ -594,7 +649,11 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, result: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, result)
-        if (requestCode != IMPORT_REQUEST && requestCode != EXPORT_REQUEST && requestCode != RESTORE_REQUEST) return
+        if (requestCode == WebDownloads.PICKER_REQUEST) {
+            webDownloads.pickerResult(resultCode, result)
+            return
+        }
+        if (requestCode !in setOf(IMPORT_REQUEST, EXPORT_REQUEST, RESTORE_REQUEST, EXTERNAL_IMPORT_REQUEST)) return
         pickerOpen = false
         busy = false
         val uri = result?.data?.takeIf { it.scheme == "content" }
@@ -603,8 +662,9 @@ class MainActivity : Activity() {
             return
         }
         when (requestCode) {
-            IMPORT_REQUEST -> enqueue(uri, mimeType = result.type)
-            RESTORE_REQUEST -> enqueue(uri, restore = true, mimeType = result.type)
+            IMPORT_REQUEST -> enqueue(uri, ImportSource.LOCAL)
+            EXTERNAL_IMPORT_REQUEST -> enqueue(uri, ImportSource.EXTERNAL)
+            RESTORE_REQUEST -> enqueue(uri, ImportSource.RESTORE)
             EXPORT_REQUEST -> confirmExport(uri)
         }
     }
@@ -616,14 +676,11 @@ class MainActivity : Activity() {
         runIo({
             val output = contentResolver.openOutputStream(uri, "wt") ?: throw IOException("无法写入备份文件")
             output.use { backups.write(it, id, includeData) }
-        }, ::operationFailed) {
-            busy = false
-            showModal("已导出 .destiny 文件", "文件已保存到你选择的位置。", cancel = "关闭")
-        }
+        }, ::operationFailed) { finishOperation() }
     }
 
-    private fun enqueue(uri: Uri, restore: Boolean = false, mimeType: String? = null) {
-        imports.addLast(Incoming(uri, restore, mimeType))
+    private fun enqueue(uri: Uri, source: ImportSource) {
+        imports.addLast(Incoming(uri, source))
         nextImport()
     }
 
@@ -633,14 +690,14 @@ class MainActivity : Activity() {
             if (importLinkPending) {
                 importLinkPending = false
                 if (currentApp != null || requestedTab != null) selectTab(null)
-                chooseImport(false)
+                chooseImport(ImportSource.EXTERNAL)
             }
             return
         }
         val incoming = imports.removeFirst()
         if (currentApp != null || requestedTab != null) selectTab(null)
         progress("正在检查导入文件…")
-        runIo({ openIncoming(incoming).use { backups.inspect(it, incoming.restore) } },
+        runIo({ openIncoming(incoming).use { backups.inspect(it, incoming.source == ImportSource.RESTORE) } },
             ::operationFailed, BackupStore.Import::close) { preview ->
             pendingImport = preview
             when (preview) {
@@ -654,9 +711,10 @@ class MainActivity : Activity() {
         val app = preview.pending.app
         val current = preview.pending.installedVersion
         val version = if (current == null) "版本 " + app.version else "当前版本 " + current + " · 导入版本 " + app.version
-        val details = listOf(app.name, version, "应用 ID  " + app.id, "入口  " + app.entry, "图标文件  " + app.icon).joinToString("\n")
+        val entry = if (app.link == null) "入口  " + app.entry else "网页链接  " + app.link
+        val details = listOf(app.name, version, "应用 ID  " + app.id, entry, "图标文件  " + app.icon).joinToString("\n")
         if (current != null && app.version < current) {
-            showModal("无法更新网页应用", details + "\n\n导入版本不能低于已安装版本。", cancel = "关闭") { _, _ ->
+            showModal("无法更新网页应用", details + "\n\n导入版本不能低于已安装版本。") { _, _ ->
                 discardImport(preview)
             }
             return
@@ -690,7 +748,7 @@ class MainActivity : Activity() {
         if (older != null) {
             val detail = older.app.name + "在备份中的版本是 " + older.app.version +
                 "，低于已安装版本 " + older.installedVersion + "。此备份无法恢复。"
-            showModal("无法恢复备份", detail, cancel = "关闭") { _, _ -> discardImport(preview) }
+            showModal("无法恢复备份", detail) { _, _ -> discardImport(preview) }
             return
         }
         val count = preview.apps.size
@@ -724,7 +782,7 @@ class MainActivity : Activity() {
 
     private fun operationFailed(error: String) {
         busy = false
-        showModal("无法完成操作", error, cancel = "关闭")
+        showModal("无法完成操作", error)
         loadNextTab()
     }
 
@@ -732,16 +790,19 @@ class MainActivity : Activity() {
         busy = false
         modal = null
         modalAction = null
-        updateStatus("", false)
+        modalIcon = null
         pushCatalog()
         loadNextTab()
         nextImport()
     }
 
-    private data class Incoming(val uri: Uri, val restore: Boolean, val mimeType: String?)
+    private enum class ImportSource { LOCAL, EXTERNAL, RESTORE }
+
+    private data class Incoming(val uri: Uri, val source: ImportSource)
 
     private fun openIncoming(incoming: Incoming): InputStream {
         val uri = incoming.uri
+        if (incoming.source != ImportSource.EXTERNAL) return open(uri)
         val displayName = try {
             contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) {
@@ -759,12 +820,8 @@ class MainActivity : Activity() {
         }
         val name = displayName?.trim()?.takeIf(String::isNotEmpty)
             ?: uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')
-        val hasExtension = name?.endsWith(Formats.EXTENSION, ignoreCase = true) == true
-        val legacyBackup = incoming.restore && name?.endsWith(".json", ignoreCase = true) == true
-        val knownType = incoming.mimeType in setOf(Formats.MIME_TYPE, Formats.ALTERNATE_MIME_TYPE) ||
-            contentResolver.getType(uri) in setOf(Formats.MIME_TYPE, Formats.ALTERNATE_MIME_TYPE)
-        if (!hasExtension && !legacyBackup && !knownType) {
-            throw IOException("请选用 .destiny 文件")
+        if (name?.endsWith(Formats.EXTENSION, ignoreCase = true) != true) {
+            throw IOException("从外部打开或分享时，请选用 .destiny 文件。其他文件可在控制台内选择「导入文件」。")
         }
         return open(uri)
     }
@@ -772,18 +829,9 @@ class MainActivity : Activity() {
     private fun open(uri: Uri): InputStream =
         contentResolver.openInputStream(uri) ?: throw IOException("无法打开文件")
 
-    private fun updateStatus(next: String, error: Boolean = false) {
-        status = next
-        statusError = error
-        if (currentApp == null) {
-            homeView.evaluateJavascript("window.dotHomeStatus?.(" + JSONObject.quote(next) + "," + error + "," + busy + ")", null)
-        }
-        else toast(next)
-    }
-
     private fun <T> runIo(
         task: () -> T,
-        failure: (String) -> Unit = { updateStatus(it, true) },
+        failure: (String) -> Unit = ::operationFailed,
         abandoned: ((T) -> Unit)? = null,
         success: (T) -> Unit
     ) {
@@ -817,5 +865,6 @@ class MainActivity : Activity() {
         private const val IMPORT_REQUEST = 101
         private const val EXPORT_REQUEST = 102
         private const val RESTORE_REQUEST = 103
+        private const val EXTERNAL_IMPORT_REQUEST = 105
     }
 }

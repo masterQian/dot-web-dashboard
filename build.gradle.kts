@@ -24,3 +24,11 @@ tasks.register<Zip>("checklistZip") {
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true
 }
+
+tasks.register<Zip>("exportCheckZip") {
+    from("examples/export-check")
+    archiveFileName.set("dot-export-check-v1.destiny")
+    destinationDirectory.set(layout.buildDirectory.dir("distributions"))
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+}

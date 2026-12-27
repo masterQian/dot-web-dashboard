@@ -52,10 +52,18 @@ data/catalog.json
 ## 运行环境与界面
 
 - 宿主为 Android 10 及以上的 Dot控制台，使用 Android System WebView。每个应用有独立、稳定的本地 HTTPS 来源，用于加载本包资源。可使用本地静态文件、ES Modules 和同源 `fetch()`，例如 `fetch("./data/catalog.json")`。
-- 正式版本需完全离线。把用到的所有资源打包，避免 CDN、在线 API、在线字体、外部 iframe、登录服务、遥测和开发服务器。不要依赖跨域请求、`eval`、Service Worker 或本地文件系统权限。需要 Worker 时使用 `blob:` Worker。
+- 网页应用可以访问 HTTP 和 HTTPS，跨域请求遵循浏览器的 CORS 规则。需要离线运行时，把用到的资源随包分发。不要依赖 `eval`、Service Worker 或本地文件系统权限。需要 Worker 时可使用 `blob:` Worker。
 - 主要面向安卓平板横屏和触屏，也要能在竖屏工作。设置 viewport，例如 `width=device-width, initial-scale=1`。主要触控目标至少 44 CSS px，兼顾滚动、键盘弹出及明暗主题。
 - 单页应用优先使用 Hash 路由，例如 `index.html#/settings`。多页应用可导航到包内实际存在的 HTML。不要使用依赖服务器回退的 History 路由。
 - 网页应用可同时在多个标签中打开。切换到别的应用或回到控制台后，原页面实例可以继续存在。关闭进程再启动时，控制台可能重开上次地址；应用仍须自行恢复业务数据，不能把关键状态只留在 JavaScript 内存。
+- 控制台内的「导入文件」按内容检查 ZIP 和应用清单，接受文件选择器提供的任意后缀。从外部打开或分享仍使用 \`.destiny\`。网页链接通过「导入网页」添加，在原网站来源下联网打开。设置属于随 APK 提供的原生内置应用，和已导入的应用共用标签栏。
+
+## 在线网页和 PWA
+
+- 有效的同源 Web App Manifest 可以在「导入网页」的预览中选择「添加为 PWA」。设置站点的 `name`、`icons`、稳定的 `id`、`start_url`、`scope` 及 `display`，用 HTTPS 提供页面。Dot 在原网站的来源下按 `start_url` 启动，并按 manifest 标识区分 PWA 条目。也可选择保存为普通网页链接。
+- PWA 是 Dot 内部条目，使用 Android WebView 的站点存储和 Service Worker。站点应自行实现和验证离线缓存；添加到 Dot 不代表整个网站可离线。网页链接和 PWA 没有宿主 `DotStorage` 或 `DotFiles` 桥接权限。同源条目可能共享登录态和缓存，Dot 备份保存条目及启动信息，站点自身的 Cookie、IndexedDB 和 Cache Storage 由 WebView 管理。
+- 对已有网页提供链接时，可以交付网站 URL 和 manifest，无需另外生成 APK；交付有宿主 SDK 能力的离线网页应用时仍按本提示的 `.destiny` 包规范。
+- 首页可按网页应用、网页链接、PWA 和内置应用筛选。所有类型共享可横向滚动的标签栏。卡片长按排序，信息按钮可查看包名、版本和图标。原生控制台提供 Material 3 Expressive 主题切换和沉浸式界面，业务页面自行适配明暗主题与可用视口。
 
 ## 数据保存与升级
 
@@ -84,6 +92,14 @@ await DotStorage.set("records", records);
 - 更新现有应用时，沿用原 ID 和现有业务数据键。常规更新递增清单版本。只有我明确要求同版本重新打包时才沿用版本号。先从我提供的旧安装包或清单确认 ID 和版本；缺少关键信息时先向我确认。
 - 业务数据结构用独立的版本字段记录。升级时读取旧格式并按需迁移，验证结果后再保存，避免用默认值静默覆盖旧数据。迁移应可重复执行并能处理空数据。新版本安装后，正在运行的旧页面会停止，原标签从新版本的清单入口重新启动。
 - 完整或单应用备份由控制台生成。备份包含所选应用的资源文件，以及用户选择包含的 DotStorage 数据。恢复后应用要能够读取对应备份版本的数据。
+
+## 文件导出
+
+- 应用主页面可以用 `<a download>` 保存 Blob URL，例如 Canvas PNG 或录制好的视频。普通保存写入平板的下载目录，页面可监听 `dotfiledownload` 事件处理结果。
+- 主页面也可以调用 `DotFiles.save(data, {name, mimeType, saveAs})`。数据支持 `Blob`、`File`、`ArrayBuffer` 和 TypedArray。默认写入下载目录，`saveAs: true` 打开系统保存对话框。
+- PNG、WebM、已有 MP4 以及其他文档和文本可按原始字节保存。将文件扩展名与内容及 MIME 对应。普通 HTTP/HTTPS 下载由 APK 处理。
+- 录制时可用 `MediaRecorder` 输出 WebM。将 WebM Blob 交给 `DotFiles.save(blob, {name: "recording.mp4", transcodeToMp4: true})`，宿主会用 Media3 在后台生成 H.264 MP4，原录制有音轨时输出 AAC。Blob 下载链接可以使用 `download="recording.mp4"` 或 `data-dot-transcode="mp4"` 请求转码。
+- Promise 和事件的 `detail` 使用同一结果结构。成功时返回 `{status: "saved", name, size}`，取消时返回 `{status: "cancelled"}`，失败时返回 `{status: "failed", error}`。单个文件上限 2 GiB，同一时间处理一次导出或网络下载。使用与文件内容匹配的扩展名和 MIME 类型。
 
 ## 交付前检查
 

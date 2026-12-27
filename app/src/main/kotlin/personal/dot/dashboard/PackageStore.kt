@@ -1,6 +1,7 @@
 package personal.dot.dashboard
 
 import android.util.AtomicFile
+import android.graphics.Bitmap
 import org.json.JSONObject
 import java.io.Closeable
 import java.io.File
@@ -16,12 +17,14 @@ import java.util.zip.ZipFile
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-internal class PackageStore(files: File) {
+internal class PackageStore(files: File, builtIns: List<AppPackage>) {
     private val packages = File(files, "packages")
     private val staging = File(files, "installing")
     private val transaction = File(files, "library-transaction")
+    private val builtIns = builtIns.associateBy(AppPackage::id)
 
     fun get(id: String): AppPackage? {
+        builtIns[id]?.let { return it }
         val dir = File(packages, Formats.id(id))
         val pointer = AtomicFile(File(dir, "active"))
         if (!pointer.baseFile.isFile && !File(dir, "active.bak").isFile) return null
@@ -32,14 +35,41 @@ internal class PackageStore(files: File) {
         return app
     }
 
-    fun list(): List<AppPackage> = packages.listFiles(File::isDirectory).orEmpty().mapNotNull { dir ->
+    fun list(): List<AppPackage> = (packages.listFiles(File::isDirectory).orEmpty().mapNotNull { dir ->
+        if (dir.name in builtIns) return@mapNotNull null
         try {
             get(dir.name)
         }
         catch (_: IOException) {
             null
         }
-    }.sortedWith(compareBy(AppPackage::name, AppPackage::id))
+    } + builtIns.values).sortedWith(compareBy(AppPackage::name, AppPackage::id))
+
+    fun addLink(website: WebsiteInfo, icon: InputStream, data: DataStore, asPwa: Boolean = false): AppPackage {
+        val pwa = if (asPwa) requireNotNull(website.pwa) else null
+        val image = pwa?.icon ?: website.icon
+        val url = pwa?.start ?: website.url
+        val id = pwa?.let { AppPackage.pwaPackageId(it.id) } ?: AppPackage.linkId(url)
+        val existing = get(id) ?: if (pwa == null) get(AppPackage.legacyLinkId(url)) else null
+        val iconName = if (image == null) "link.svg" else "icon.png"
+        val manifest = AppPackage.linkManifest(url, pwa?.title ?: website.title, iconName, existing?.id ?: id)
+        if (pwa != null) manifest.put("pwaId", pwa.id).put("pwaScope", pwa.scope)
+        val work = File(staging, UUID.randomUUID().toString())
+        val site = File(work, "site")
+        Formats.mkdir(site)
+        try {
+            File(site, Formats.MANIFEST).writeText(manifest.toString())
+            File(site, "index.html").writeText("<!doctype html><meta charset=\"utf-8\"><title>网页链接</title>")
+            File(site, iconName).outputStream().use { output ->
+                if (image == null) icon.copyTo(output)
+                else if (!image.compress(Bitmap.CompressFormat.PNG, 100, output)) throw IOException("无法保存网站图标。")
+            }
+            val app = AppPackage.read(site)
+            return install(PendingInstall(app, existing?.version, work), data)
+        } finally {
+            work.deleteRecursively()
+        }
+    }
 
     fun prepare(input: InputStream): PendingInstall {
         val expiresBefore = System.currentTimeMillis() - 24L * 60 * 60 * 1000
@@ -57,6 +87,7 @@ internal class PackageStore(files: File) {
             if (!File(extracted, Formats.MANIFEST).isFile) throw IOException("ZIP 根目录缺少 " + Formats.MANIFEST)
 
             val candidate = AppPackage.read(extracted)
+            if (candidate.id.startsWith(AppPackage.BUILTIN_PREFIX)) throw IOException("内置应用由控制台提供。")
             return PendingInstall(candidate, get(candidate.id)?.version, work)
         }
         catch (e: Exception) {
@@ -82,9 +113,10 @@ internal class PackageStore(files: File) {
     }
 
     fun copyForTab(app: AppPackage, destination: File): AppPackage {
+        val root = requireNotNull(app.root)
         try {
-            for (original in app.root.walkTopDown()) {
-                val output = File(destination, original.relativeTo(app.root).path)
+            for (original in root.walkTopDown()) {
+                val output = File(destination, original.relativeTo(root).path)
                 if (original.isDirectory) Formats.mkdir(output)
                 else {
                     try {
@@ -107,10 +139,11 @@ internal class PackageStore(files: File) {
     }
 
     fun writeZip(app: AppPackage, destination: OutputStream) {
+        val root = requireNotNull(app.root)
         ZipOutputStream(destination).use { zip ->
             zip.setLevel(java.util.zip.Deflater.BEST_COMPRESSION)
-            for (file in app.root.walkTopDown().drop(1)) {
-                val path = file.relativeTo(app.root).invariantSeparatorsPath
+            for (file in root.walkTopDown().drop(1)) {
+                val path = file.relativeTo(root).invariantSeparatorsPath
                 zip.putNextEntry(ZipEntry(if (file.isDirectory) path + "/" else path))
                 if (file.isFile) file.inputStream().use { it.copyTo(zip) }
                 zip.closeEntry()
@@ -126,6 +159,7 @@ internal class PackageStore(files: File) {
 
     fun delete(id: String, data: DataStore) {
         recover(data)
+        if (id.startsWith(AppPackage.BUILTIN_PREFIX)) throw IOException("内置应用随控制台提供，无法删除。")
         if (get(id) == null) throw IOException("应用未安装")
         replace(mapOf(id to null), data) { data.remove(id) }
     }
@@ -154,7 +188,7 @@ internal class PackageStore(files: File) {
                 if (app != null) {
                     Formats.mkdir(destination)
                     val version = app.version.toString()
-                    if (!app.root.renameTo(File(destination, version))) throw IOException("无法恢复应用资源")
+                    if (!requireNotNull(app.root).renameTo(File(destination, version))) throw IOException("无法恢复应用资源")
                     Formats.atomicWrite(AtomicFile(File(destination, "active")), version.toByteArray())
                 }
             }
