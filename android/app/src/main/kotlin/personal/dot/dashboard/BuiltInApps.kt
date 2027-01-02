@@ -19,10 +19,13 @@ import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.textview.MaterialTextView
 import com.google.android.material.R as MaterialR
 
+internal const val GITHUB_APP_ID = "dot.builtin.github"
+
 internal class BuiltInApps(
     private val context: Context,
     private val preferences: SharedPreferences,
-    private val theme: ConsoleTheme
+    private val theme: ConsoleTheme,
+    githubPage: () -> View
 ) {
     private val host = context.packageManager.getPackageInfo(context.packageName, 0)
     private val registration = listOf(
@@ -30,7 +33,8 @@ internal class BuiltInApps(
             SettingsPage(context, host.versionName.orEmpty(), host.longVersionCode, restoreTabs, theme) { enabled ->
                 preferences.edit().putBoolean(RESTORE_TABS, enabled).apply()
             }
-        }
+        },
+        Entry(AppPackage.native(GITHUB_APP_ID, "GitHub", host.longVersionCode.toInt(), "github-icon.png"), githubPage)
     )
     val entries: List<AppPackage> = registration.map(Entry::app) +
         AppPackage.native("dot.builtin.chatgpt", "ChatGPT", host.longVersionCode.toInt(), "chatgpt-icon.png")

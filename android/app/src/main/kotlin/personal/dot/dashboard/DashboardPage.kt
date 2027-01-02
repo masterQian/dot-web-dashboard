@@ -2,7 +2,6 @@ package personal.dot.dashboard
 
 import android.content.Context
 import android.content.res.ColorStateList
-import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -31,6 +30,8 @@ internal class DashboardPage(
     action: (String) -> Unit,
     private val open: (String) -> Unit,
     private val info: (String) -> Unit,
+    private val manage: (String) -> Unit,
+    private val delete: (String) -> Unit,
     private val reorder: (List<String>) -> Unit
 ) : LinearLayout(context) {
     private val layout = GridLayoutManager(context, 2)
@@ -44,8 +45,6 @@ internal class DashboardPage(
     private val searchField = TextInputLayout(context)
     private val chips = ChipGroup(context)
     private val controls = listOf(
-        Triple("导出备份", R.drawable.ic_backup_out, "backup"),
-        Triple("恢复备份", R.drawable.ic_backup_in, "restore"),
         Triple("导入文件", R.drawable.ic_file_add, "import"),
         Triple("导入网页", R.drawable.ic_link_add, "link")
     ).map { (text, icon, key) ->
@@ -229,7 +228,7 @@ internal class DashboardPage(
         val items = ArrayList<AppPackage>()
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Card =
             Card(MaterialCardView(context).apply {
-                layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.px(128)).apply {
+                layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.px(132)).apply {
                     setMargins(context.px(4), context.px(4), context.px(4), context.px(4))
                 }
                 radius = context.px(22).toFloat()
@@ -247,9 +246,9 @@ internal class DashboardPage(
     private inner class Card(private val card: MaterialCardView) : RecyclerView.ViewHolder(card) {
         private val icon = ImageView(context)
         private val title = label("", MaterialR.style.TextAppearance_Material3_TitleSmall)
-        private val category = badge("", MaterialR.attr.colorTertiaryContainer, MaterialR.attr.colorOnTertiaryContainer)
-        private val runningBadge = badge("运行中", MaterialR.attr.colorSecondaryContainer, MaterialR.attr.colorOnSecondaryContainer)
         private val showInfo = context.iconButton(R.drawable.ic_info, "应用信息")
+        private val showManagement = context.iconButton(R.drawable.ic_manage, "管理应用")
+        private val showDelete = context.iconButton(R.drawable.ic_delete, "删除应用")
 
         init {
             val content = LinearLayout(context).apply {
@@ -264,59 +263,53 @@ internal class DashboardPage(
                 }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                     topMargin = context.px(6)
                 })
+            }
+            card.addView(LinearLayout(context).apply {
+                orientation = VERTICAL
+                addView(content, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
                 addView(LinearLayout(context).apply {
                     gravity = Gravity.CENTER
-                    addView(category)
-                    addView(runningBadge, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                        marginStart = context.px(5)
-                    })
-                }, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = context.px(6)
-                })
-            }
-            card.addView(content, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-            card.addView(showInfo, FrameLayout.LayoutParams(context.px(44), context.px(44), Gravity.END or Gravity.TOP))
+                    for (button in listOf(showInfo, showManagement, showDelete)) {
+                        addView(button, LayoutParams(0, context.px(42), 1f))
+                    }
+                }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            }, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         }
 
         fun bind(app: AppPackage) {
             AppIcons.bind(icon, app, 46)
             title.text = app.name
             val active = app.id in running
-            category.text = when (app.kind) {
+            val category = when (app.kind) {
                 "builtIn" -> "内置应用"
                 "link" -> "网页链接"
                 "pwa" -> "PWA"
                 else -> "网页应用"
             }
-            runningBadge.visibility = if (active) View.VISIBLE else View.GONE
             card.strokeColor = context.role(androidx.appcompat.R.attr.colorPrimary)
             card.strokeWidth = if (active) context.px(2) else 0
-            card.contentDescription = app.name + "，" + category.text + if (active) "，运行中" else ""
+            card.contentDescription = app.name + "，" + category + if (active) "，运行中" else ""
             card.setOnClickListener {
                 if (!blocked) {
                     resetSearchFocus()
                     open(app.id)
                 }
             }
-            showInfo.contentDescription = app.name + "的信息"
-            showInfo.setOnClickListener {
+            bindAction(showInfo, app, "的信息", info)
+            showManagement.isEnabled = !app.builtIn
+            showDelete.isEnabled = !app.builtIn
+            bindAction(showManagement, app, "的管理", manage)
+            bindAction(showDelete, app, "的删除", delete)
+        }
+
+        private fun bindAction(button: View, app: AppPackage, description: String, action: (String) -> Unit) {
+            button.contentDescription = app.name + description
+            button.setOnClickListener {
                 if (!blocked) {
                     resetSearchFocus()
-                    info(app.id)
+                    action(app.id)
                 }
             }
         }
     }
-
-    private fun badge(value: String, fill: Int, ink: Int) =
-        label(value, MaterialR.style.TextAppearance_Material3_LabelMedium).apply {
-            gravity = Gravity.CENTER
-            setSingleLine()
-            setPadding(context.px(7), context.px(2), context.px(7), context.px(2))
-            setTextColor(context.role(ink))
-            background = GradientDrawable().apply {
-                cornerRadius = context.px(12).toFloat()
-                setColor(context.role(fill))
-            }
-        }
 }

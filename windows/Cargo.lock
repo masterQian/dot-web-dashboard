@@ -843,7 +843,7 @@ dependencies = [
 
 [[package]]
 name = "dot-console"
-version = "1.0.6"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -859,13 +859,14 @@ dependencies = [
  "tempfile",
  "ureq",
  "url",
+ "uuid",
  "webview2-com",
  "windows",
 ]
 
 [[package]]
 name = "dot-core"
-version = "1.0.6"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "serde",

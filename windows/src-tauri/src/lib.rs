@@ -1,5 +1,7 @@
 mod files;
+mod github;
 mod sites;
+mod tab_overlay;
 mod web;
 
 use anyhow::{Context, Result, ensure};
@@ -10,6 +12,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
@@ -23,9 +26,11 @@ const FILE_EXPORT: &str = include_str!("../../../android/app/src/main/assets/fil
 const CHAT_ICON: &[u8] = include_bytes!("../../../android/app/src/main/assets/chatgpt-icon.png");
 const SETTINGS_ICON: &[u8] =
     include_bytes!("../../../android/app/src/main/assets/settings-icon.svg");
+const GITHUB_ICON: &[u8] = include_bytes!("../../../android/app/src/main/assets/github-icon.png");
 const LINK_ICON: &[u8] = include_bytes!("../../../android/app/src/main/assets/website-link.svg");
 const CHAT: &str = "dot.builtin.chatgpt";
 const SETTINGS: &str = "dot.builtin.settings";
+const GITHUB: &str = "dot.builtin.github";
 
 struct ConsoleState {
     root: PathBuf,
@@ -63,6 +68,7 @@ fn catalog(store: &Store) -> Value {
     let mut apps = vec![
         builtin(CHAT, "ChatGPT", Some("https://chatgpt.com/")),
         builtin(SETTINGS, "设置", None),
+        builtin(GITHUB, "GitHub", None),
     ];
     apps.extend(store.list().map(|item| {
         let mut app = serde_json::to_value(&item.manifest).unwrap_or_default();
@@ -76,7 +82,7 @@ fn catalog(store: &Store) -> Value {
 }
 
 fn builtin(id: &str, name: &str, url: Option<&str>) -> Value {
-    json!({"id":id,"name":name,"url":url,"version":7,"kind":"builtIn",
+    json!({"id":id,"name":name,"url":url,"version":8,"kind":"builtIn",
         "implementation":if url.is_some() {"在线网页"} else {"Windows 原生"}})
 }
 
@@ -120,23 +126,19 @@ fn dispatch(state: &State, action: &str, args: Value) -> Result<Value> {
             Ok(Value::Null)
         }
         "import" => {
-            let restore = args["restore"].as_bool().unwrap_or(false);
             let Some(path) = rfd::FileDialog::new()
-                .set_title(if restore {
-                    "恢复 Dot 备份"
-                } else {
-                    "导入文件"
-                })
+                .set_title("导入单个 Dot 应用")
                 .pick_file()
             else {
                 return Ok(Value::Null);
             };
-            prepare_file(state, &path, restore)
+            prepare_file(state, &path)
         }
+        "local-import" => local_import(state, field(&args, "id")?, local_transfer(&args)?),
         "incoming" => {
             let file = lock(&state.opened_files)?.pop_front();
             Ok(file
-                .map(|path| prepare_file(state, &path, false))
+                .map(|path| prepare_file(state, &path))
                 .transpose()?
                 .unwrap_or_default())
         }
@@ -162,25 +164,89 @@ fn dispatch(state: &State, action: &str, args: Value) -> Result<Value> {
             Ok(result)
         }
         "export" => {
-            let id = args["id"].as_str();
-            let name = format!("{}.destiny", id.unwrap_or("dot-backup"));
+            let id = field(&args, "id")?;
+            let mode = local_transfer(&args)?;
+            let version = state
+                .store()?
+                .get(id)
+                .context("应用未安装")?
+                .manifest
+                .version;
+            let name = match mode {
+                LocalTransfer::Package => format!("{id}-v{version}.destiny"),
+                LocalTransfer::Data => format!("{id}-data.json"),
+                LocalTransfer::Both => format!("{id}-v{version}-with-data.destiny"),
+            };
+            let (label, extension) = mode.file_type();
             let Some(path) = rfd::FileDialog::new()
-                .set_title("导出 Dot 应用或备份")
-                .add_filter("Dot 应用包与备份", &["destiny"])
+                .set_title(format!("导出{label}"))
+                .add_filter(label, &[extension])
                 .set_file_name(name)
                 .save_file()
             else {
                 return Ok(Value::Null);
             };
-            state
-                .store()?
-                .export(&path, id, args["data"].as_bool().unwrap_or(true))?;
+            let store = state.store()?;
+            match mode {
+                LocalTransfer::Data => store.export_data_file(&path, id)?,
+                _ => store.export(&path, Some(id), mode == LocalTransfer::Both)?,
+            }
             Ok(json!(path))
+        }
+        "cloud-settings" => github::settings(),
+        "cloud-configure" => github::configure(field(&args, "repository")?, field(&args, "token")?),
+        "cloud-disconnect" => github::disconnect(),
+        "cloud-apps" => Ok(json!(github::Client::connect()?.apps()?)),
+        "cloud-app" => {
+            let id = field(&args, "id")?;
+            let client = github::Client::connect()?;
+            Ok(json!({"versions":client.versions(id)?,"backups":client.backups(id)?}))
+        }
+        "cloud-preview-data" => {
+            let id = field(&args, "id")?;
+            let bytes = github::Client::connect()?.restore(id, field(&args, "name")?)?;
+            dot_core::preview_user_data(id, &bytes)
+        }
+        "cloud-download" => {
+            let id = field(&args, "id")?;
+            let version = args["version"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .context("应用版本无效")?;
+            let client = github::Client::connect()?;
+            let mut file = tempfile::NamedTempFile::new_in(state.cache())?;
+            client.download_package(id, version, file.as_file_mut())?;
+            let data = args["backup"]
+                .as_str()
+                .map(|name| client.restore(id, name))
+                .transpose()?;
+            let prepared = state
+                .store()?
+                .prepare(file.path(), false)?
+                .with_cloud_backup(id, version, data.as_deref())?;
+            queue_prepared(state, prepared)
+        }
+        "cloud-list" => {
+            let id = field(&args, "id")?;
+            ensure!(state.store()?.get(id).is_some(), "应用未安装");
+            Ok(json!(github::Client::connect()?.backups(id)?))
+        }
+        "cloud-upload" => upload_to_github(state, field(&args, "id")?),
+        "cloud-restore" => {
+            let id = field(&args, "id")?;
+            ensure!(state.store()?.get(id).is_some(), "应用未安装");
+            let bytes = github::Client::connect()?.restore(id, field(&args, "name")?)?;
+            let prepared = state.store()?.prepare_user_data(id, &bytes)?;
+            close_page(state, id)?;
+            state.store()?.install(prepared, STORAGE)?;
+            let mut result = catalog(&*state.store()?);
+            result["changed"] = json!([id]);
+            Ok(result)
         }
         "remove" => {
             let id = field(&args, "id")?;
-            state.store()?.delete(id)?;
             close_page(state, id)?;
+            state.store()?.delete(id)?;
             Ok(catalog(&*state.store()?))
         }
         "rename" => {
@@ -221,11 +287,117 @@ fn dispatch(state: &State, action: &str, args: Value) -> Result<Value> {
     }
 }
 
-fn prepare_file(state: &State, path: &Path, restore: bool) -> Result<Value> {
-    let prepared = state.store()?.prepare(path, restore)?;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalTransfer {
+    Package,
+    Data,
+    Both,
+}
+
+impl LocalTransfer {
+    fn file_type(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Package => ("应用包", "destiny"),
+            Self::Data => ("用户数据", "json"),
+            Self::Both => ("应用包和用户数据", "destiny"),
+        }
+    }
+}
+
+fn local_transfer(args: &Value) -> Result<LocalTransfer> {
+    match field(args, "mode")? {
+        "package" => Ok(LocalTransfer::Package),
+        "data" => Ok(LocalTransfer::Data),
+        "both" => Ok(LocalTransfer::Both),
+        _ => anyhow::bail!("无效的本地导入导出类型"),
+    }
+}
+
+fn local_import(state: &State, id: &str, mode: LocalTransfer) -> Result<Value> {
+    let (label, extension) = mode.file_type();
+    let Some(path) = rfd::FileDialog::new()
+        .set_title(format!("选择{label}并覆盖本机内容"))
+        .add_filter(label, &[extension])
+        .pick_file()
+    else {
+        return Ok(Value::Null);
+    };
+    let prepared = {
+        let store = state.store()?;
+        ensure!(store.get(id).is_some(), "应用未安装");
+        if mode == LocalTransfer::Data {
+            let mut payload = Vec::new();
+            fs::File::open(&path)?
+                .take(40 * 1024 * 1024 + 1)
+                .read_to_end(&mut payload)?;
+            store.prepare_user_data(id, &payload)?
+        } else {
+            let prepared = store.prepare(&path, false)?;
+            prepared.require_local_package(id, mode == LocalTransfer::Both)?;
+            prepared
+        }
+    };
+    if mode == LocalTransfer::Data {
+        close_page(state, id)?;
+    }
+    let changed = state.store()?.install(prepared, STORAGE)?;
+    if mode != LocalTransfer::Data {
+        close_page(state, id)?;
+    }
+    let mut result = catalog(&*state.store()?);
+    result["changed"] = json!(changed);
+    Ok(result)
+}
+
+fn prepare_file(state: &State, path: &Path) -> Result<Value> {
+    let prepared = state.store()?.prepare(path, false)?;
+    prepared.require_single_app(None)?;
+    queue_prepared(state, prepared)
+}
+
+fn queue_prepared(state: &State, prepared: Prepared) -> Result<Value> {
     let token = state.next();
     lock(&state.pending)?.insert(token, prepared);
     preview(state, token)
+}
+
+fn upload_to_github(state: &State, id: &str) -> Result<Value> {
+    let version = state
+        .store()?
+        .get(id)
+        .context("应用未安装")?
+        .manifest
+        .version;
+    let client = github::Client::connect()?;
+    let exists = client.package_exists(id, version)?;
+    let package = if exists {
+        None
+    } else {
+        Some(tempfile::tempdir_in(state.cache())?)
+    };
+    let archive = package.as_ref().map(|dir| dir.path().join("app.destiny"));
+    let records = {
+        let store = state.store()?;
+        ensure!(
+            store
+                .get(id)
+                .is_some_and(|item| item.manifest.version == version),
+            "应用版本已变化，请重试"
+        );
+        if let Some(path) = &archive {
+            store.export(path, Some(id), false)?;
+        }
+        store.export_user_data(id)?
+    };
+    if let Some(path) = archive {
+        ensure!(
+            path.metadata()?.len() <= github::PACKAGE_MAX,
+            "应用包超过 GitHub 单文件上传限制"
+        );
+        client.ensure_package(id, version, &fs::read(path)?)?;
+    }
+    let name = client.backup(id, &records)?;
+    Ok(json!({"name":name}))
 }
 
 fn preview(state: &State, token: u64) -> Result<Value> {
@@ -289,7 +461,7 @@ async fn layout(
             }
         }
         for pane in &panes {
-            if pane.id == SETTINGS {
+            if matches!(pane.id.as_str(), SETTINGS | GITHUB) {
                 continue;
             }
             if !pages.contains_key(&pane.id) {
@@ -326,6 +498,7 @@ fn read_icon(
         let (mime, bytes) = match id {
             CHAT => ("image/png", CHAT_ICON.to_vec()),
             SETTINGS => ("image/svg+xml", SETTINGS_ICON.to_vec()),
+            GITHUB => ("image/png", GITHUB_ICON.to_vec()),
             _ => {
                 let store = state.store()?;
                 let app = store.get(id).context("应用未安装")?;
@@ -410,6 +583,7 @@ pub fn run() {
                     "console",
                     WebviewUrl::App("index.html".into()),
                 )
+                .disable_drag_drop_handler()
                 .data_directory(state.root.join("webview"))
                 .auto_resize(),
                 LogicalPosition::new(0, 0),
@@ -417,7 +591,24 @@ pub fn run() {
             )?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![console, layout, read_icon])
+        .on_window_event(|window, event| {
+            if window.label() == "dot"
+                && matches!(
+                    event,
+                    tauri::WindowEvent::Focused(false)
+                        | tauri::WindowEvent::Moved(_)
+                        | tauri::WindowEvent::Resized(_)
+                )
+            {
+                tab_overlay::hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            console,
+            layout,
+            read_icon,
+            tab_overlay::tab_drop_hint
+        ])
         .run(tauri::generate_context!());
     if let Err(error) = result {
         eprintln!("无法启动 Dot 控制台：{error}");

@@ -1,13 +1,20 @@
 package personal.dot.dashboard
 
+import android.content.ClipData
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.DashPathEffect
+import android.graphics.Paint
 import android.text.TextUtils
+import android.view.DragEvent
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.LinearLayout
 import androidx.recyclerview.widget.DiffUtil
-import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.card.MaterialCardView
@@ -20,11 +27,20 @@ internal class BrowserTabs(
     private val close: (String) -> Unit,
     private val reorder: (List<String>) -> Unit
 ) : RecyclerView(context) {
+    data class DraggedTab(val id: String)
+
     private val cards = Cards()
     private val row = LinearLayoutManager(context, HORIZONTAL, false)
     private var active: String? = null
     private var left: String? = null
     private var right: String? = null
+    private var sortTarget: View? = null
+    private val sortOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = context.role(androidx.appcompat.R.attr.colorPrimary)
+        style = Paint.Style.STROKE
+        strokeWidth = context.px(2).toFloat()
+        pathEffect = DashPathEffect(floatArrayOf(context.px(5).toFloat(), context.px(4).toFloat()), 0f)
+    }
 
     init {
         layoutManager = row
@@ -33,10 +49,51 @@ internal class BrowserTabs(
         isHorizontalScrollBarEnabled = true
         clipToPadding = false
         setPadding(context.px(2), 0, context.px(8), 0)
-        reorderOnHold(ItemTouchHelper.LEFT or ItemTouchHelper.RIGHT, { true }, { from, to ->
-            cards.items.add(to, cards.items.removeAt(from))
-            cards.notifyItemMoved(from, to)
-        }, { reorder(cards.items.map(AppPackage::id)) })
+        setOnDragListener { _, event ->
+            val drag = event.localState as? DraggedTab ?: return@setOnDragListener false
+            when (event.action) {
+                DragEvent.ACTION_DRAG_LOCATION -> {
+                    val edge = context.px(24)
+                    if (event.x < edge) scrollBy(-context.px(12), 0)
+                    if (event.x > width - edge) scrollBy(context.px(12), 0)
+                    val target = nearestTab(event.x)
+                    setSortTarget(target?.takeUnless {
+                        cards.items.getOrNull(getChildAdapterPosition(it))?.id == drag.id
+                    })
+                }
+                DragEvent.ACTION_DROP -> {
+                    val from = cards.items.indexOfFirst { it.id == drag.id }
+                    val to = nearestTab(event.x)?.let(::getChildAdapterPosition) ?: NO_POSITION
+                    if (from >= 0 && to in cards.items.indices && from != to) {
+                        val ids = cards.items.map(AppPackage::id).toMutableList()
+                        ids.add(to, ids.removeAt(from))
+                        reorder(ids)
+                    }
+                    setSortTarget(null)
+                }
+                DragEvent.ACTION_DRAG_EXITED, DragEvent.ACTION_DRAG_ENDED -> setSortTarget(null)
+            }
+            true
+        }
+    }
+
+    private fun nearestTab(x: Float): View? = (0 until childCount).asSequence()
+        .map(::getChildAt).minByOrNull { kotlin.math.abs(x - (it.left + it.right) / 2f) }
+
+    private fun setSortTarget(view: View?) {
+        if (sortTarget === view) return
+        sortTarget = view
+        invalidate()
+    }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        super.dispatchDraw(canvas)
+        val target = sortTarget ?: return
+        if (target.parent !== this) return
+        val inset = sortOutline.strokeWidth
+        val radius = context.px(18).toFloat()
+        canvas.drawRoundRect(target.left + inset, target.top + inset, target.right - inset,
+            target.bottom - inset, radius, radius, sortOutline)
     }
 
     fun render(apps: List<AppPackage>, active: String?, left: String?, right: String?) {
@@ -96,6 +153,7 @@ internal class BrowserTabs(
     }
 
     private inner class Tab(private val card: MaterialCardView) : ViewHolder(card) {
+        private var dragId: String? = null
         private val icon = ImageView(context)
         private val title = MaterialTextView(context).apply {
             setTextAppearance(MaterialR.style.TextAppearance_Material3_LabelLarge)
@@ -115,9 +173,35 @@ internal class BrowserTabs(
                 addView(dismiss, LinearLayout.LayoutParams(context.px(44), context.px(44)))
             }
             card.addView(strip)
+            card.setOnLongClickListener { startDrag() }
+            var mouseDownX = 0f
+            var mouseDownY = 0f
+            val slop = ViewConfiguration.get(context).scaledTouchSlop
+            card.setOnTouchListener { _, event ->
+                if (event.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE) return@setOnTouchListener false
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        mouseDownX = event.x
+                        mouseDownY = event.y
+                        card.parent.requestDisallowInterceptTouchEvent(true)
+                    }
+                    MotionEvent.ACTION_MOVE -> if (kotlin.math.hypot(event.x - mouseDownX, event.y - mouseDownY) > slop) {
+                        card.cancelLongPress()
+                        return@setOnTouchListener startDrag()
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> card.parent.requestDisallowInterceptTouchEvent(false)
+                }
+                false
+            }
+        }
+
+        private fun startDrag(): Boolean {
+            val id = dragId ?: return false
+            return card.startDragAndDrop(ClipData.newPlainText("Dot 标签", id), View.DragShadowBuilder(card), DraggedTab(id), 0)
         }
 
         fun bind(app: AppPackage) {
+            dragId = app.id
             bindPane(app)
             AppIcons.bind(icon, app, 20)
             dismiss.contentDescription = "关闭 " + app.name
@@ -133,10 +217,12 @@ internal class BrowserTabs(
                 else -> null
             }
             card.isSelected = selected
-            card.setCardBackgroundColor(context.role(if (selected) MaterialR.attr.colorSecondaryContainer
-                else if (pane != null) MaterialR.attr.colorSurfaceContainerHighest else MaterialR.attr.colorSurfaceContainer))
-            title.setTextColor(context.role(if (selected) MaterialR.attr.colorOnSecondaryContainer
+            card.setCardBackgroundColor(context.role(if (selected) androidx.appcompat.R.attr.colorPrimary
+                else MaterialR.attr.colorSurfaceContainer))
+            title.setTextColor(context.role(if (selected) MaterialR.attr.colorOnPrimary
                 else MaterialR.attr.colorOnSurface))
+            dismiss.iconTint = android.content.res.ColorStateList.valueOf(context.role(
+                if (selected) MaterialR.attr.colorOnPrimary else MaterialR.attr.colorOnSurfaceVariant))
             title.text = if (pane == null) app.name else "$pane · ${app.name}"
         }
     }

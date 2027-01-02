@@ -85,6 +85,60 @@ pub struct Prepared {
     records: Option<Records>,
 }
 
+impl Prepared {
+    pub fn with_cloud_backup(
+        mut self,
+        id: &str,
+        version: u32,
+        data: Option<&[u8]>,
+    ) -> Result<Self> {
+        self.require_local_package(id, false)?;
+        ensure!(
+            self.items[0].manifest.version == version,
+            "云端文件的应用版本与文件名不一致"
+        );
+        if let Some(data) = data {
+            self.records = Some(single_app_records(id, data)?);
+        }
+        Ok(self)
+    }
+
+    pub fn require_local_package(&self, id: &str, include_data: bool) -> Result<()> {
+        ensure!(self.items.len() == 1, "请选择包含一个应用包的文件");
+        self.require_single_app(Some(id))?;
+        if include_data {
+            ensure!(
+                self.records
+                    .as_ref()
+                    .is_some_and(|records| records.contains_key(id)),
+                "请选择包含应用包和用户数据的 .destiny 文件"
+            );
+        } else {
+            ensure!(self.records.is_none(), "请选择仅包含应用包的 .destiny 文件");
+        }
+        Ok(())
+    }
+
+    pub fn require_single_app(&self, expected: Option<&str>) -> Result<()> {
+        let mut ids = self
+            .items
+            .iter()
+            .map(|item| item.manifest.id.as_str())
+            .chain(
+                self.records
+                    .iter()
+                    .flat_map(|records| records.keys().map(String::as_str)),
+            );
+        let first = ids.next().context("此文件不含应用或用户数据")?;
+        ensure!(ids.all(|id| id == first), "请选择单个应用的 .destiny 文件");
+        ensure!(
+            expected.is_none_or(|id| id == first),
+            "这个文件属于其他应用，无法覆盖当前应用"
+        );
+        Ok(())
+    }
+}
+
 struct Staged {
     manifest: Manifest,
     directory: TempDir,
@@ -444,9 +498,19 @@ impl Store {
 
     pub fn delete(&mut self, id: &str) -> Result<()> {
         let mut next = self.db.clone();
-        ensure!(next.installed.remove(id).is_some(), "应用无法删除");
+        let removed = next.installed.remove(id).context("应用无法删除")?;
         next.records.remove(id);
-        self.commit(next)
+        self.commit(next)?;
+        if removed.object.starts_with("package-")
+            && removed.object.len() <= 128
+            && removed
+                .object
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            let _ = fs::remove_dir_all(self.directory(&removed));
+        }
+        Ok(())
     }
 
     pub fn storage(&mut self, id: &str, request: &Value) -> Result<Value> {
@@ -501,6 +565,24 @@ impl Store {
         Ok(Value::Null)
     }
 
+    pub fn export_user_data(&self, id: &str) -> Result<Vec<u8>> {
+        ensure!(self.get(id).is_some(), "应用未安装");
+        let data = self.db.records.get(id).cloned().unwrap_or_default();
+        Ok(serde_json::to_vec(&json!({
+            "format": "dot-dashboard-data",
+            "version": 1,
+            "apps": {(id): data}
+        }))?)
+    }
+
+    pub fn prepare_user_data(&self, id: &str, payload: &[u8]) -> Result<Prepared> {
+        ensure!(self.get(id).is_some(), "应用未安装");
+        Ok(Prepared {
+            items: vec![],
+            records: Some(single_app_records(id, payload)?),
+        })
+    }
+
     pub fn export(&self, path: &Path, id: Option<&str>, include_data: bool) -> Result<()> {
         let parent = path.parent().context("导出路径无效")?;
         let mut output = NamedTempFile::new_in(parent)?;
@@ -546,6 +628,15 @@ impl Store {
             }
             zip.finish()?;
         }
+        output.as_file().sync_all()?;
+        output.persist(path)?;
+        Ok(())
+    }
+
+    pub fn export_data_file(&self, path: &Path, id: &str) -> Result<()> {
+        let payload = self.export_user_data(id)?;
+        let mut output = NamedTempFile::new_in(path.parent().context("导出路径无效")?)?;
+        output.write_all(&payload)?;
         output.as_file().sync_all()?;
         output.persist(path)?;
         Ok(())
@@ -655,7 +746,7 @@ fn same_origin(a: &Url, b: &Url) -> bool {
     a.origin() == b.origin()
 }
 
-fn validate_id(id: &str) -> Result<()> {
+pub fn validate_id(id: &str) -> Result<()> {
     ensure!(
         id.len() <= 120
             && id.contains('.')
@@ -859,6 +950,21 @@ fn validate_records(records: &Records) -> Result<()> {
         "应用数据总量超过 32 MiB"
     );
     Ok(())
+}
+
+pub fn preview_user_data(id: &str, payload: &[u8]) -> Result<Value> {
+    let records = single_app_records(id, payload)?;
+    Ok(serde_json::to_value(&records[id])?)
+}
+
+fn single_app_records(id: &str, payload: &[u8]) -> Result<Records> {
+    ensure!(payload.len() as u64 <= 40 * MIB, "数据文件超过大小限制");
+    let records = read_records(payload)?;
+    ensure!(
+        records.len() == 1 && records.contains_key(id),
+        "备份必须只包含当前应用的数据"
+    );
+    Ok(records)
 }
 
 fn read_records(mut source: impl Read) -> Result<Records> {

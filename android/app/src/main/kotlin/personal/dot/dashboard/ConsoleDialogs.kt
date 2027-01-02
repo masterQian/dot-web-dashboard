@@ -11,7 +11,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import androidx.appcompat.app.AlertDialog
-import com.google.android.material.checkbox.MaterialCheckBox
+import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.textfield.TextInputEditText
@@ -24,7 +24,7 @@ internal class ConsoleDialogs(
     private val context: Activity,
     private val dark: Boolean,
     private val app: (String) -> AppPackage?,
-    private val respond: (Int, String, Boolean, String) -> Unit
+    private val respond: (Int, String, String) -> Unit
 ) {
     private var current: AlertDialog? = null
     private var token: Int? = null
@@ -47,11 +47,16 @@ internal class ConsoleDialogs(
             setPadding(context.px(24), context.px(4), context.px(24), context.px(14))
         }
         val input = TextInputEditText(context)
-        val checked = MaterialCheckBox(context).apply {
-            text = "包含用户数据"
-            isChecked = true
+        val github = model.optJSONObject("githubConfig")
+        var credential: TextInputEditText? = null
+        val submit: (String) -> Unit = { action ->
+            val value = input.text?.toString().orEmpty()
+            val submitted = if (github != null && action == "accept") {
+                JSONObject().put("repository", value).put("token", credential?.text?.toString().orEmpty()).toString()
+            } else value
+            credential?.text?.clear()
+            respond(next, action, submitted)
         }
-        val submit: (String) -> Unit = { action -> respond(next, action, checked.isChecked, input.text?.toString().orEmpty()) }
         val pkg = model.optJSONObject("packageInfo")?.optJSONObject("manifest")
         val found = pkg?.optString("id")?.let(app)
         if (found != null || previewIcon != null) {
@@ -69,7 +74,12 @@ internal class ConsoleDialogs(
             }, LinearLayout.LayoutParams(context.px(48), context.px(48)))
         }
         val detail = model.optString("detail")
-        if (detail.isNotEmpty()) body.addView(label(detail, MaterialR.style.TextAppearance_Material3_BodyMedium))
+        if (detail.isNotEmpty()) body.addView(label(detail, MaterialR.style.TextAppearance_Material3_BodyMedium).apply {
+            if (model.optBoolean("selectableDetail")) {
+                typeface = android.graphics.Typeface.MONOSPACE
+                setTextIsSelectable(true)
+            }
+        })
         if (pkg != null) {
             val known = linkedMapOf("name" to "应用名称", "id" to "包名", "version" to "应用版本",
                 "manifestVersion" to "清单版本", "entry" to "入口文件", "icon" to "图标文件",
@@ -106,7 +116,49 @@ internal class ConsoleDialogs(
                 if (model.has("inputError")) error = model.optString("inputError")
             })
         }
-        if (model.optBoolean("checkbox")) body.addView(checked)
+        if (github != null) {
+            input.setText(github.optString("repository"))
+            body.addView(field("私有仓库（所有者/仓库）", input))
+            credential = TextInputEditText(context).apply {
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                isSaveEnabled = false
+                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            }.also { key ->
+                body.addView(field("Fine-grained personal access token", key).apply {
+                    helperText = if (github.optBoolean("saved")) "留空保留已保存的令牌" else "令牌需要此仓库的 Contents 权限"
+                })
+            }
+        }
+        model.optJSONArray("sections")?.let { sections ->
+            val wide = context.resources.configuration.screenWidthDp >= 720
+            val columns = LinearLayout(context).apply {
+                orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            }
+            for (index in 0 until sections.length()) {
+                val section = sections.getJSONObject(index)
+                val group = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, context.px(12), if (wide && index == 0) context.px(12) else 0, 0)
+                    addView(label(section.getString("heading"), MaterialR.style.TextAppearance_Material3_TitleMedium))
+                    section.optString("status").takeIf(String::isNotBlank)?.let {
+                        addView(label(it, MaterialR.style.TextAppearance_Material3_BodyMedium))
+                    }
+                    section.optJSONArray("rows")?.let { rows ->
+                        for (row in 0 until rows.length()) addView(transferRow(rows.getJSONObject(row), submit))
+                    }
+                    val items = section.getJSONArray("items")
+                    for (item in 0 until items.length()) {
+                        val entry = items.getJSONObject(item)
+                        addView(context.actionButton(entry.getString("label"), R.drawable.ic_manage).apply {
+                            setOnClickListener { submit(entry.getString("action")) }
+                        })
+                    }
+                }
+                columns.addView(group, if (wide) LinearLayout.LayoutParams(0, -2, if (index == 0) 1.25f else 1f)
+                    else LinearLayout.LayoutParams(-1, -2))
+            }
+            body.addView(columns)
+        }
         if (progress) body.addView(LinearProgressIndicator(context).apply { isIndeterminate = true },
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, context.px(18)))
 
@@ -150,6 +202,37 @@ internal class ConsoleDialogs(
         current?.dismiss()
         current = null
         token = null
+    }
+
+    private fun transferRow(row: JSONObject, submit: (String) -> Unit) = LinearLayout(context).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, context.px(5), 0, context.px(5))
+        val title = row.getString("label")
+        addView(LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(label(title, MaterialR.style.TextAppearance_Material3_TitleSmall))
+            addView(label(row.getString("extension"), MaterialR.style.TextAppearance_Material3_BodySmall))
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        for ((key, text) in listOf("import" to "导入", "export" to "导出")) {
+            addView(MaterialButton(context, null, MaterialR.attr.materialButtonOutlinedStyle).apply {
+                this.text = text
+                contentDescription = text + title
+                minWidth = 0
+                minimumWidth = 0
+                setPadding(context.px(7), 0, context.px(7), 0)
+                setOnClickListener { submit(row.getString(key)) }
+            }, LinearLayout.LayoutParams(-2, context.px(48)).apply {
+                marginStart = context.px(4)
+            })
+        }
+    }
+
+    private fun field(title: String, input: TextInputEditText) = TextInputLayout(context).apply {
+        hint = title
+        boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_OUTLINE
+        setPadding(0, context.px(10), 0, 0)
+        input.setSingleLine()
+        addView(input)
     }
 
     private fun label(value: String, style: Int) = MaterialTextView(context).apply {

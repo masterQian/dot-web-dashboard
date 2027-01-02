@@ -18,7 +18,6 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient.FileChooserParams
 import android.widget.LinearLayout
 import android.widget.Toast
-import androidx.appcompat.widget.PopupMenu
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -27,16 +26,23 @@ import com.google.android.material.R as MaterialR
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.ArrayDeque
 import java.util.UUID
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private lateinit var packages: PackageStore
     private lateinit var data: DataStore
     private lateinit var backups: BackupStore
+    private lateinit var github: GitHubBackups
     private lateinit var webDownloads: WebDownloads
     private lateinit var builtIns: BuiltInApps
     private lateinit var consoleTheme: ConsoleTheme
@@ -53,7 +59,6 @@ class MainActivity : Activity() {
     private var rightTab: Tab? = null
     private var rightFocused = false
     private var showingHome = true
-    private var chooseForRight = false
     private val activeTab: Tab? get() = if (showingHome) null else if (rightFocused) rightTab else leftTab
     private var catalog = emptyList<AppPackage>()
         set(value) {
@@ -67,13 +72,14 @@ class MainActivity : Activity() {
     private val imports = ArrayDeque<Incoming>()
     private var pendingImport: BackupStore.Import? = null
     private var modal: JSONObject? = null
-    private var modalAction: ((String, Boolean) -> Unit)? = null
+    private var modalAction: ((String) -> Unit)? = null
     private var modalInputAction: ((String) -> Unit)? = null
     private var modalSerial = 0
     private var modalIcon: Bitmap? = null
     private var websiteProbe: WebsiteProbe? = null
     private var exportId: String? = null
-    private var exportData = true
+    private var transfer = LocalTransfer.PACKAGE
+    private var importTarget: String? = null
     private var pickerOpen = false
     private var webInput: WebInput? = null
     private var importLinkPending = false
@@ -85,11 +91,14 @@ class MainActivity : Activity() {
         super.onCreate(state)
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        builtIns = BuiltInApps(this, getPreferences(MODE_PRIVATE), consoleTheme)
+        builtIns = BuiltInApps(this, getPreferences(MODE_PRIVATE), consoleTheme) {
+            GitHubPage(this, ::configureGitHub, ::loadGitHubPage, ::browseGitHubApp).also { it.refresh() }
+        }
         dialogs = ConsoleDialogs(this, consoleTheme.dark, { id -> appsById[id] }, ::respondToModal)
         packages = PackageStore(filesDir, builtIns.entries)
         data = DataStore(filesDir)
         backups = BackupStore(packages, data, cacheDir)
+        github = GitHubBackups(this)
         webDownloads = WebDownloads(this, { view -> !pickerOpen && content.isShowing(view) },
             ::toast,
             state?.getBoolean("webExportPickerOpen") ?: false, packages::prepare) { preview ->
@@ -97,7 +106,8 @@ class MainActivity : Activity() {
             nextImport()
         }
         exportId = state?.getString("exportId")
-        exportData = state?.getBoolean("exportData", true) ?: true
+        importTarget = state?.getString("importTarget")
+        transfer = LocalTransfer.entries.firstOrNull { it.name == state?.getString("transfer") } ?: LocalTransfer.PACKAGE
         pickerOpen = state?.getBoolean("pickerOpen") ?: false
         importLinkPending = state?.getBoolean("importLinkPending") ?: false
         busy = pickerOpen
@@ -122,7 +132,8 @@ class MainActivity : Activity() {
         saveWorkspace()
         if (routeSavePending) saveTabs()
         state.putString("exportId", exportId)
-        state.putBoolean("exportData", exportData)
+        state.putString("importTarget", importTarget)
+        state.putString("transfer", transfer.name)
         state.putBoolean("pickerOpen", pickerOpen)
         state.putBoolean("webExportPickerOpen", webDownloads.pickerOpen)
         state.putBoolean("importLinkPending", importLinkPending)
@@ -166,12 +177,11 @@ class MainActivity : Activity() {
 
     @Deprecated("Handled through the Activity back callback on supported versions.")
     override fun onBackPressed() {
-        if (modal != null) respondToModal(modal?.optInt("token") ?: 0, "cancel", false)
+        if (modal != null) respondToModal(modal?.optInt("token") ?: 0, "cancel")
         else if (!showingHome) {
             val web = activeTab?.page as? WebView
             if (web?.canGoBack() == true) web.goBack() else selectTab(null)
         }
-        else if (chooseForRight) leftTab?.let(::selectTab)
         else if (!busy) super.onBackPressed()
     }
 
@@ -197,16 +207,14 @@ class MainActivity : Activity() {
             minimumHeight = dp(52)
             setBackgroundColor(role(MaterialR.attr.colorSurfaceContainer))
         }
-        val home = iconButton(R.drawable.ic_toolbar_back, "返回控制台").apply {
+        val home = iconButton(R.mipmap.ic_launcher, "返回 Dot 控制台").apply {
+            iconTint = null
+            iconSize = dp(26)
             setOnClickListener { selectTab(null) }
         }
         tabStrip = BrowserTabs(this, ::selectById, ::closeTab, ::reorderTabs)
-        val split = iconButton(R.drawable.ic_split_view, "双栏选项").apply {
-            setOnClickListener { showSplitMenu(it) }
-        }
         bar.addView(home, LinearLayout.LayoutParams(dp(48), dp(52)))
         bar.addView(tabStrip, LinearLayout.LayoutParams(0, dp(52), 1f))
-        bar.addView(split, LinearLayout.LayoutParams(dp(48), dp(52)))
         bar.visibility = View.GONE
         content = TabContent(this, getPreferences(MODE_PRIVATE).getFloat("paneFraction", .5f), { right ->
             if (rightFocused != right) {
@@ -216,7 +224,7 @@ class MainActivity : Activity() {
             }
         }, { fraction ->
             getPreferences(MODE_PRIVATE).edit().putFloat("paneFraction", fraction).apply()
-        })
+        }, ::collapseSplit, ::dropPlan, ::dropTab)
         root.addView(bar, LinearLayout.LayoutParams(-1, -2))
         root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
@@ -225,9 +233,11 @@ class MainActivity : Activity() {
 
     private fun initializeHome() {
         val version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
-        homeView = DashboardPage(this, version, ::homeAction, ::openApp, { id ->
-            if (!busy && modal == null) catalog.firstOrNull { it.id == id }?.let(::appMenu)
-        }, ::reorderApps)
+        homeView = DashboardPage(this, version, ::homeAction, ::openApp,
+            { id -> if (!busy && modal == null) appsById[id]?.let(::appMenu) },
+            { id -> if (!busy && modal == null) appsById[id]?.takeUnless(AppPackage::builtIn)?.let(::manageApp) },
+            { id -> if (!busy && modal == null) appsById[id]?.takeUnless(AppPackage::builtIn)?.let(::confirmDelete) },
+            ::reorderApps)
         content.attach(homeView)
         content.show(homeView, null, false)
         runIo({
@@ -306,7 +316,7 @@ class MainActivity : Activity() {
             tabs.add(it)
             saveTabs()
         }
-        if (chooseForRight && tab !== leftTab) showOnRight(tab) else selectTab(tab)
+        selectTab(tab)
     }
 
     private fun loadNextTab() {
@@ -373,7 +383,6 @@ class MainActivity : Activity() {
     }
 
     private fun selectTab(tab: Tab?) {
-        chooseForRight = false
         showingHome = tab == null
         when {
             tab == null -> homeView.resetSearchFocus()
@@ -385,47 +394,47 @@ class MainActivity : Activity() {
         workspaceChanged()
     }
 
-    private fun showSplitMenu(anchor: View) {
-        if (busy || modal != null) return
-        val menu = PopupMenu(this, anchor)
-        val choices = tabs.filter { it !== leftTab && it !== rightTab }
-        for (tab in choices) {
-            val app = appsById[tab.id] ?: continue
-            menu.menu.add("右栏打开 " + app.name).setOnMenuItemClickListener {
-                showOnRight(tab)
-                true
-            }
+    private fun dropPlan(id: String, right: Boolean): TabContent.DropHint? {
+        if (busy || modal != null) return null
+        val app = appsById[id] ?: return null
+        if (tabs.none { it.id == id }) return null
+        if (showingHome || leftTab == null) return TabContent.DropHint(false, "打开 " + app.name, fullWidth = true)
+        if (rightTab == null) {
+            return if (id == leftTab?.id) null else TabContent.DropHint(true, "在右栏打开 " + app.name)
         }
-        menu.menu.add("从控制台选择右栏应用").setOnMenuItemClickListener {
-            selectTab(null)
-            chooseForRight = true
-            true
-        }
-        if (rightTab != null) {
-            menu.menu.add("交换左右栏").setOnMenuItemClickListener {
-                val left = leftTab
-                leftTab = rightTab
-                rightTab = left
-                rightFocused = !rightFocused
-                workspaceChanged()
-                true
-            }
-            menu.menu.add("退出双栏").setOnMenuItemClickListener {
-                leftTab = activeTab
-                rightTab = null
-                rightFocused = false
-                workspaceChanged()
-                true
-            }
-        }
-        menu.show()
+        val target = if (right) rightTab else leftTab
+        if (target?.id == id) return null
+        val title = if (id == leftTab?.id || id == rightTab?.id) "交换左右栏"
+            else (if (right) "替换右栏为 " else "替换左栏为 ") + app.name
+        return TabContent.DropHint(right, title)
     }
 
-    private fun showOnRight(tab: Tab) {
-        chooseForRight = false
-        showingHome = false
-        rightTab = tab
-        rightFocused = true
+    private fun dropTab(id: String, right: Boolean) {
+        val hint = dropPlan(id, right) ?: return
+        val tab = tabs.first { it.id == id }
+        when {
+            showingHome || leftTab == null -> {
+                leftTab = tab
+                rightTab = null
+                showingHome = false
+            }
+            rightTab != null && (tab === leftTab || tab === rightTab) -> {
+                val previousLeft = leftTab
+                leftTab = rightTab
+                rightTab = previousLeft
+            }
+            hint.right -> rightTab = tab
+            else -> leftTab = tab
+        }
+        rightFocused = hint.right
+        workspaceChanged()
+    }
+
+    private fun collapseSplit() {
+        if (rightTab == null || busy || modal != null) return
+        leftTab = activeTab
+        rightTab = null
+        rightFocused = false
         workspaceChanged()
     }
 
@@ -436,15 +445,15 @@ class MainActivity : Activity() {
     }
 
     private fun renderWorkspace() {
-        bar.visibility = if (showingHome) View.GONE else View.VISIBLE
+        bar.visibility = if (tabs.isEmpty()) View.GONE else View.VISIBLE
         if (showingHome) content.show(homeView, null, false)
         else content.show(leftTab?.page, rightTab?.page, rightTab != null)
         renderTabs()
     }
 
     private fun renderTabs() {
-        if (!showingHome) tabStrip.render(tabs.mapNotNull { appsById[it.id] }, activeTab?.id,
-            leftTab?.id?.takeIf { rightTab != null }, rightTab?.id)
+        tabStrip.render(tabs.mapNotNull { appsById[it.id] }, activeTab?.id,
+            leftTab?.id?.takeIf { !showingHome && rightTab != null }, rightTab?.id?.takeUnless { showingHome })
     }
 
     private fun reorderTabs(ids: List<String>) {
@@ -519,8 +528,6 @@ class MainActivity : Activity() {
         when (method) {
             "import" -> chooseImport(ImportSource.LOCAL)
             "link" -> showLinkDialog()
-            "backup" -> chooseExport(null)
-            "restore" -> chooseImport(ImportSource.RESTORE)
         }
     }
 
@@ -594,12 +601,13 @@ class MainActivity : Activity() {
         return uri?.takeIf { it.scheme == "content" }
     }
 
-    private fun chooseImport(source: ImportSource) {
+    private fun chooseImport(source: ImportSource, target: String? = null, mode: LocalTransfer = LocalTransfer.PACKAGE) {
+        importTarget = target
+        transfer = mode
         launchPicker(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),
             when (source) {
                 ImportSource.LOCAL -> IMPORT_REQUEST
                 ImportSource.EXTERNAL -> EXTERNAL_IMPORT_REQUEST
-                ImportSource.RESTORE -> RESTORE_REQUEST
             })
     }
 
@@ -626,7 +634,7 @@ class MainActivity : Activity() {
                     val preview = if (pwa == null) details else "检测到 PWA\n启动地址  " + pwa.start +
                         "\n包名  " + AppPackage.pwaPackageId(pwa.id)
                     showModal(pwa?.title ?: website.title, preview, if (pwa == null) "导入" else "添加为 PWA",
-                        extra = if (pwa != null) "作为网页链接" else null, previewIcon = pwa?.icon ?: website.icon) { action, _ ->
+                        extra = if (pwa != null) "作为网页链接" else null, previewIcon = pwa?.icon ?: website.icon) { action ->
                         if (action == "accept") addWebsite(website, pwa != null)
                         if (action == "extra" && pwa != null) addWebsite(website, false)
                     }
@@ -649,48 +657,301 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun chooseExport(app: AppPackage?) {
-        exportId = app?.id
-        val date = java.time.LocalDate.now()
-        val name = (app?.id ?: "dot-backup") + "-" + date + Formats.EXTENSION
+    private fun chooseExport(app: AppPackage, mode: LocalTransfer) {
+        exportId = app.id
+        transfer = mode
+        val name = when (mode) {
+            LocalTransfer.PACKAGE -> "${app.id}-v${app.version}${Formats.EXTENSION}"
+            LocalTransfer.DATA -> "${app.id}-data.json"
+            LocalTransfer.BOTH -> "${app.id}-v${app.version}-with-data${Formats.EXTENSION}"
+        }
         launchPicker(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-            .setType(Formats.MIME_TYPE).putExtra(Intent.EXTRA_TITLE, name), EXPORT_REQUEST)
-    }
-
-    private fun confirmExport(uri: Uri) {
-        val app = exportId?.let { id -> catalog.firstOrNull { it.id == id } }
-        val label = if (app == null) "确认导出全部应用" else "确认导出「" + app.name + "」"
-        val message = when {
-            app == null -> "备份包含已导入的应用包、网页链接和通过 DotStorage 保存的用户数据。"
-            app.pwaId != null -> "备份包含 PWA 条目的启动地址和应用信息。"
-            app.link != null -> "备份包含网页链接。打开网页仍需联网。"
-            else -> "备份包含此应用的完整文件资源。"
-        }
-        showModal(label, message, "导出", checkbox = exportId != null) { action, checked ->
-            if (action == "accept") {
-                exportData = exportId == null || checked
-                export(uri)
-            }
-        }
+            .setType(if (mode == LocalTransfer.DATA) "application/json" else Formats.MIME_TYPE)
+            .putExtra(Intent.EXTRA_TITLE, name), EXPORT_REQUEST)
     }
 
     private fun appMenu(app: AppPackage) {
-        if (app.builtIn) {
-            showModal(app.name, "", packageInfo = app.details())
-            return
-        }
-        showModal(app.name, "", "导出", extra = if (app.canRename) "改名" else "删除",
-            negative = "删除".takeIf { app.canRename }, packageInfo = app.details()) { action, _ ->
-            when (action) {
-                "accept" -> chooseExport(app)
-                "extra" -> if (app.canRename) renameLink(app) else confirmDelete(app)
-                "negative" -> confirmDelete(app)
+        showModal(app.name, "", packageInfo = app.details())
+    }
+
+    private fun manageApp(app: AppPackage) {
+        renderManagement(app, null, "正在读取云备份…")
+        val loading = modalSerial
+        runWork(cloudIo, {
+            val repository = github.repository()
+            repository to repository?.let { runCatching { github.connect().list(app.id) } }
+        }, { error ->
+            if (modal?.optInt("token") == loading) renderManagement(app, null, error)
+        }) { (repository, result) ->
+            if (modal?.optInt("token") == loading) {
+                val status = when {
+                    repository == null -> "请在内置「GitHub」配置私有仓库。"
+                    result?.isFailure == true -> message(result.exceptionOrNull() as? Exception ?: IOException("读取失败"))
+                    result?.getOrNull().isNullOrEmpty() -> "此应用还没有云备份。"
+                    else -> "选择一条记录恢复用户数据。"
+                }
+                renderManagement(app, repository, status, result?.getOrNull().orEmpty())
             }
         }
     }
 
+    private fun renderManagement(app: AppPackage, repository: String?, status: String, records: List<GitHubBackups.Backup> = emptyList()) {
+        fun entry(label: String, action: String) = JSONObject().put("label", label).put("action", action)
+        val rows = JSONArray()
+        for (mode in LocalTransfer.entries) {
+            rows.put(JSONObject().put("label", mode.title).put("extension", if (mode == LocalTransfer.DATA) ".json" else ".destiny")
+                .put("import", "import-" + mode.name).put("export", "export-" + mode.name))
+        }
+        val local = JSONArray()
+        if (app.canRename) local.put(entry("修改名称", "rename"))
+        val cloud = JSONArray()
+        if (repository != null) {
+            cloud.put(entry("备份到 GitHub", "upload")).put(entry("刷新备份记录", "refresh"))
+        } else {
+            cloud.put(entry("打开 GitHub", "open-github"))
+        }
+        for (record in records) cloud.put(entry(backupDate(record), record.name))
+        val sections = JSONArray()
+            .put(JSONObject().put("heading", "本地").put("rows", rows).put("items", local)
+                .put("status", "导入会覆盖该行所列的本机内容。请选择属于当前应用的文件。"))
+            .put(JSONObject().put("heading", "最近云备份").put("status", listOfNotNull(repository, status).joinToString("\n"))
+                .put("items", cloud))
+        showModal("管理「" + app.name + "」", "", sections = sections) { action ->
+            for (mode in LocalTransfer.entries) {
+                if (action == "import-" + mode.name) {
+                    chooseImport(ImportSource.LOCAL, app.id, mode)
+                    return@showModal
+                }
+                if (action == "export-" + mode.name) {
+                    chooseExport(app, mode)
+                    return@showModal
+                }
+            }
+            when (action) {
+                "rename" -> if (app.canRename) renameLink(app)
+                "refresh" -> manageApp(app)
+                "upload" -> confirmCloudUpload(app)
+                "open-github" -> openApp(GITHUB_APP_ID)
+                else -> records.firstOrNull { it.name == action }?.let { confirmCloudRestore(app, it) }
+            }
+        }
+    }
+
+    private fun loadGitHubPage(page: GitHubPage, request: Int) {
+        runWork(cloudIo, {
+            val repository = github.repository()
+            repository to (if (repository == null) emptyList() else github.connect().apps())
+        }, { error -> page.render(request, error, emptyList()) }) { (repository, ids) ->
+            val status = when {
+                repository == null -> "配置私有仓库后可浏览云端应用和备份。"
+                ids.isEmpty() -> "$repository · 暂无应用记录"
+                else -> repository
+            }
+            page.render(request, status, ids)
+        }
+    }
+
+    private fun refreshGitHubPage() {
+        tabs.firstOrNull { it.id == GITHUB_APP_ID }?.let { (it.page as? GitHubPage)?.refresh() }
+    }
+
+    private fun browseGitHubApp(id: String) {
+        if (busy || modal != null) return
+        progress("正在读取云端应用…")
+        runWork(cloudIo, {
+            val client = github.connect()
+            client.versions(id) to client.list(id)
+        }, ::operationFailed) { (versions, records) ->
+            busy = false
+            showGitHubApp(id, versions, records)
+        }
+    }
+
+    private fun showGitHubApp(id: String, versions: List<Int>, records: List<GitHubBackups.Backup>) {
+        val installed = appsById[id]?.version ?: 0
+        val downloadable = versions.filter { it >= installed }
+        val packages = cloudSection("应用包版本", when {
+            versions.isEmpty() -> "云端暂无应用包。"
+            downloadable.isEmpty() -> "云端版本 " + versions.joinToString() + "，本机版本 v$installed。"
+            installed > 0 -> "本机版本 v$installed"
+            else -> null
+        }, downloadable.map { "选择 v$it" to "version-$it" })
+        val history = cloudSection("用户数据备份（最近 10 条）",
+            "云端暂无用户数据。".takeIf { records.isEmpty() },
+            records.map { backupDate(it) to it.name })
+        showModal(id, "", sections = JSONArray().put(packages).put(history)) { action ->
+            if (action.startsWith("version-")) {
+                val version = action.removePrefix("version-").toIntOrNull()
+                if (version != null && version in downloadable) showGitHubDownload(id, version, versions, records)
+            } else records.firstOrNull { it.name == action }?.let { backup ->
+                progress("正在读取用户数据…")
+                runWork(cloudIo, { readCloudData(github.connect(), id, backup.name).getJSONObject(id).toString() },
+                    ::operationFailed) { text ->
+                    busy = false
+                    showGitHubData(backup, text, 0) { showGitHubApp(id, versions, records) }
+                }
+            }
+        }
+    }
+
+    private fun showGitHubData(backup: GitHubBackups.Backup, text: String, offset: Int, back: () -> Unit) {
+        val pageSize = 8000
+        val end = minOf(text.length, offset + pageSize)
+        showModal(backupDate(backup), text.substring(offset, end), "下一页".takeIf { end < text.length },
+            extra = "上一页".takeIf { offset > 0 }, negative = "返回备份列表", selectableDetail = true) { action ->
+            when (action) {
+                "accept" -> showGitHubData(backup, text, end, back)
+                "extra" -> showGitHubData(backup, text, maxOf(0, offset - pageSize), back)
+                else -> back()
+            }
+        }
+    }
+
+    private fun showGitHubDownload(id: String, version: Int, versions: List<Int>, records: List<GitHubBackups.Backup>) {
+        val choices = listOf("只下载应用包" to "package") + records.map { "携带 " + backupDate(it) to it.name }
+        showModal("下载 $id v$version", "选择随应用包一起导入的用户数据。", negative = "返回应用",
+            sections = JSONArray().put(cloudSection("下载选项", null, choices))) { action ->
+            val backup = records.firstOrNull { it.name == action }
+            if (action == "package" || backup != null) downloadGitHubApp(id, version, backup)
+            else showGitHubApp(id, versions, records)
+        }
+    }
+
+    private fun cloudSection(heading: String, status: String?, actions: List<Pair<String, String>>): JSONObject {
+        val items = JSONArray()
+        for ((label, action) in actions) items.put(JSONObject().put("label", label).put("action", action))
+        return JSONObject().put("heading", heading).put("status", status).put("items", items)
+    }
+
+    private fun downloadGitHubApp(id: String, version: Int, backup: GitHubBackups.Backup?) {
+        progress("正在下载应用包…")
+        runWork(cloudIo, {
+            val client = github.connect()
+            val archive = File.createTempFile("dot-github-", Formats.EXTENSION, cacheDir)
+            try {
+                archive.outputStream().use { client.downloadPackage(id, version, it) }
+                val values = backup?.let { readCloudData(client, id, it.name) }
+                val pending = packages.prepare(archive)
+                if (pending.app.id != id || pending.app.version != version) {
+                    pending.close()
+                    throw IOException("云端文件的应用包名或版本与文件名不一致。")
+                }
+                if (values == null) BackupStore.Install(pending) else BackupStore.Restore(listOf(pending), values)
+            } finally {
+                archive.delete()
+            }
+        }, ::operationFailed, BackupStore.Import::close, ::presentImport)
+    }
+
+    private fun readCloudData(client: GitHubBackups.Client, id: String, name: String): JSONObject {
+        val values = client.downloadData(id, name).inputStream().use(data::readBackup)
+        if (values.keys().asSequence().toSet() != setOf(id)) throw IOException("此备份与应用包名不匹配")
+        return values
+    }
+
+    private fun configureGitHub() {
+        if (busy || modal != null) return
+        progress("正在读取 GitHub 配置…")
+        runWork(cloudIo, github::repository, { error ->
+            busy = false
+            showGitHubSettings("", true, error)
+        }) { repository ->
+            busy = false
+            showGitHubSettings(repository.orEmpty(), repository != null)
+        }
+    }
+
+    private fun showGitHubSettings(repository: String, saved: Boolean, error: String? = null) {
+        showModal("GitHub 云备份设置", error ?: "浏览和下载需要 Contents 读取权限，上传备份需要读写权限。", "验证并保存",
+            extra = "清除配置".takeIf { saved },
+            githubConfig = JSONObject().put("repository", repository).put("saved", saved),
+            submitInput = { value ->
+                val form = JSONObject(value)
+                val name = form.getString("repository").trim()
+                val token = form.getString("token")
+                progress("正在验证 GitHub 私有仓库…")
+                runWork(cloudIo, { github.configure(name, token) }, { validationError ->
+                    busy = false
+                    showGitHubSettings(name, saved, validationError)
+                }) {
+                    finishOperation()
+                    refreshGitHubPage()
+                    toast("GitHub 私有仓库已验证并保存。")
+                }
+            }
+        ) { action ->
+            if (action == "extra") showModal("清除本机 GitHub 配置", "云端已有备份会保留。", "清除") { confirmed ->
+                if (confirmed == "accept") {
+                    progress("正在清除 GitHub 配置…")
+                    runWork(cloudIo, github::disconnect, ::operationFailed) {
+                        finishOperation()
+                        refreshGitHubPage()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun confirmCloudUpload(app: AppPackage) {
+        showModal("备份「" + app.name + "」", "将上传用户数据。云端缺少当前版本时，也会上传应用包。", "备份") { action ->
+            if (action == "accept") {
+                progress("正在上传 GitHub 云备份…")
+                runWork(cloudIo, { uploadCloud(app) }, ::operationFailed) {
+                    finishOperation()
+                    toast("已备份到 GitHub。")
+                }
+            }
+        }
+    }
+
+    private fun uploadCloud(app: AppPackage) {
+        val client = github.connect()
+        val needsPackage = !client.hasPackage(app.id, app.version)
+        val (file, bytes) = try {
+            io.submit<Pair<File?, ByteArray>> {
+                val installed = packages.get(app.id) ?: throw IOException("应用未安装")
+                if (installed.version != app.version) throw IOException("应用版本已变化，请重新备份")
+                val dataBytes = ByteArrayOutputStream().apply { data.export(this, installed.id, listOf(installed.id)) }.toByteArray()
+                val archive = if (needsPackage) File.createTempFile("dot-cloud-", Formats.EXTENSION, cacheDir) else null
+                try {
+                    archive?.outputStream()?.use { packages.writeZip(installed, it) }
+                    archive to dataBytes
+                } catch (error: Exception) {
+                    archive?.delete()
+                    throw error
+                }
+            }.get()
+        } catch (error: ExecutionException) {
+            throw error.cause as? Exception ?: error
+        }
+        try {
+            if (file != null) client.uploadPackage(app.id, app.version, file)
+            client.uploadData(app.id, bytes)
+        } finally {
+            file?.delete()
+        }
+    }
+
+    private fun confirmCloudRestore(app: AppPackage, backup: GitHubBackups.Backup) {
+        showModal("恢复「" + app.name + "」", backupDate(backup) + "\n\n此记录会覆盖本机应用的用户数据。", "恢复") { action ->
+            if (action == "accept") {
+                progress("正在从 GitHub 恢复…")
+                runWork(cloudIo, { readCloudData(github.connect(), app.id, backup.name) }, ::operationFailed) { values ->
+                    reopenTabs(setOf(app.id))
+                    runIo({ data.restore(values) }) {
+                        finishOperation()
+                        toast("已从 GitHub 恢复用户数据。")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun backupDate(backup: GitHubBackups.Backup): String =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(backup.timestamp))
+
     private fun confirmDelete(app: AppPackage) {
-        showModal("删除「" + app.name + "」", "该应用的标签页会关闭，应用文件和通过 DotStorage 保存的用户数据将被删除。", "删除", destructive = true) { confirm, _ ->
+        showModal("删除「" + app.name + "」", "该应用的标签页会关闭，应用文件和通过 DotStorage 保存的用户数据将被删除。", "删除", destructive = true) { confirm ->
             if (confirm == "accept") {
                 progress("正在删除应用…")
                 runIo({ packages.delete(app.id, data) }, ::operationFailed) {
@@ -733,7 +994,6 @@ class MainActivity : Activity() {
         heading: String,
         detail: String,
         accept: String? = null,
-        checkbox: Boolean = false,
         destructive: Boolean = false,
         extra: String? = null,
         negative: String? = null,
@@ -742,20 +1002,25 @@ class MainActivity : Activity() {
         nameInput: String? = null,
         inputError: String? = null,
         previewIcon: Bitmap? = null,
+        sections: JSONArray? = null,
+        githubConfig: JSONObject? = null,
+        selectableDetail: Boolean = false,
         submitInput: ((String) -> Unit)? = null,
-        action: (String, Boolean) -> Unit = { _, _ -> }
+        action: (String) -> Unit = { _ -> }
     ) {
         modal = JSONObject().put("token", ++modalSerial).put("heading", heading).put("detail", detail)
-            .put("accept", accept).put("extra", extra).put("negative", negative).put("checkbox", checkbox)
+            .put("accept", accept).put("extra", extra).put("negative", negative)
             .put("destructive", destructive).put("packageInfo", packageInfo)
             .put("urlInput", urlInput).put("nameInput", nameInput).put("inputError", inputError)
+            .put("sections", sections).put("githubConfig", githubConfig)
+            .put("selectableDetail", selectableDetail)
         modalAction = action
         modalInputAction = submitInput
         modalIcon = previewIcon
         pushCatalog()
     }
 
-    private fun respondToModal(token: Int, action: String, checked: Boolean, input: String = "") {
+    private fun respondToModal(token: Int, action: String, input: String = "") {
         val selected = modal ?: return
         if (selected.optInt("token") != token) return
         val callback = modalAction ?: return
@@ -766,7 +1031,7 @@ class MainActivity : Activity() {
         modalIcon = null
         if (action == "accept" && selected.has("urlInput")) probeWebsite(input)
         else if (action == "accept" && inputAction != null) inputAction(input)
-        else callback(action, checked)
+        else callback(action)
         pushCatalog()
         nextImport()
         loadNextTab()
@@ -843,30 +1108,80 @@ class MainActivity : Activity() {
             finishOperation()
             return
         }
-        if (requestCode !in setOf(IMPORT_REQUEST, EXPORT_REQUEST, RESTORE_REQUEST, EXTERNAL_IMPORT_REQUEST)) return
+        if (requestCode !in setOf(IMPORT_REQUEST, EXPORT_REQUEST, EXTERNAL_IMPORT_REQUEST)) return
         pickerOpen = false
         busy = false
+        val target = importTarget
+        importTarget = null
         val uri = result?.data?.takeIf { it.scheme == "content" }
         if (resultCode != RESULT_OK || uri == null) {
             finishOperation()
             return
         }
         when (requestCode) {
-            IMPORT_REQUEST -> enqueue(uri, ImportSource.LOCAL)
+            IMPORT_REQUEST -> if (target == null) enqueue(uri, ImportSource.LOCAL) else importManaged(uri, target, transfer)
             EXTERNAL_IMPORT_REQUEST -> enqueue(uri, ImportSource.EXTERNAL)
-            RESTORE_REQUEST -> enqueue(uri, ImportSource.RESTORE)
-            EXPORT_REQUEST -> confirmExport(uri)
+            EXPORT_REQUEST -> export(uri, transfer)
         }
     }
 
-    private fun export(uri: Uri) {
-        val id = exportId
-        val includeData = exportData
-        progress("正在生成 .destiny 文件…")
+    private fun export(uri: Uri, mode: LocalTransfer) {
+        val id = exportId ?: return operationFailed("应用未安装。")
+        progress("正在导出" + mode.title + "…")
         runIo({
+            if (packages.get(id)?.builtIn != false) throw IOException("应用未安装。")
             val output = contentResolver.openOutputStream(uri, "wt") ?: throw IOException("无法写入备份文件")
-            output.use { backups.write(it, id, includeData) }
-        }, ::operationFailed) { finishOperation() }
+            output.use {
+                if (mode == LocalTransfer.DATA) data.export(it, id, listOf(id))
+                else backups.write(it, id, mode == LocalTransfer.BOTH)
+            }
+        }, ::operationFailed) {
+            finishOperation()
+            toast("已导出" + mode.title + "。")
+        }
+    }
+
+    private fun importManaged(uri: Uri, id: String, mode: LocalTransfer) {
+        progress("正在检查" + mode.title + "…")
+        runIo({
+            if (packages.get(id)?.builtIn != false) throw IOException("应用未安装。")
+            if (mode == LocalTransfer.DATA) {
+                val values = open(uri).use(data::readBackup)
+                if (values.keys().asSequence().toSet() != setOf(id)) throw IOException("数据文件必须只包含当前应用的用户数据。")
+                BackupStore.Restore(emptyList(), values)
+            } else {
+                val preview = open(uri).use { backups.inspect(it, false) }
+                try {
+                    preview.requireSingleApp(id)
+                    if (mode == LocalTransfer.PACKAGE && preview !is BackupStore.Install) {
+                        throw IOException("请选择仅包含应用包的 .destiny 文件。")
+                    }
+                    if (mode == LocalTransfer.BOTH && (preview !is BackupStore.Restore || !preview.values.has(id))) {
+                        throw IOException("请选择包含应用包和用户数据的 .destiny 文件。")
+                    }
+                    preview
+                } catch (error: Exception) {
+                    preview.close()
+                    throw error
+                }
+            }
+        }, ::operationFailed, BackupStore.Import::close) { preview ->
+            progress("正在导入" + mode.title + "…")
+            reopenTabs(setOf(id), if (mode == LocalTransfer.DATA) emptySet() else setOf(id))
+            runIo({
+                preview.use {
+                    when (it) {
+                        is BackupStore.Install -> packages.install(it.pending, data)
+                        is BackupStore.Restore -> packages.restore(it.apps, data, it.values)
+                    }
+                }
+                packages.list()
+            }) { apps ->
+                catalog = apps
+                finishOperation()
+                toast("已导入" + mode.title + "。")
+            }
+        }
     }
 
     private fun enqueue(uri: Uri, source: ImportSource) {
@@ -887,7 +1202,19 @@ class MainActivity : Activity() {
             is Incoming.Download -> presentImport(incoming.preview)
             is Incoming.Document -> {
                 progress("正在检查导入文件…")
-                runIo({ openIncoming(incoming).use { backups.inspect(it, incoming.source == ImportSource.RESTORE) } },
+                runIo({
+                    val preview = openIncoming(incoming).use { backups.inspect(it, false) }
+                    if (preview is BackupStore.Restore) {
+                        try {
+                            preview.requireSingleApp(null)
+                        }
+                        catch (error: IOException) {
+                            preview.close()
+                            throw error
+                        }
+                    }
+                    preview
+                },
                     ::operationFailed, BackupStore.Import::close, ::presentImport)
             }
         }
@@ -908,7 +1235,7 @@ class MainActivity : Activity() {
         val entry = if (app.link == null) "入口  " + app.entry else "网页链接  " + app.link
         val details = listOf(app.name, version, "应用 ID  " + app.id, entry, "图标文件  " + app.icon).joinToString("\n")
         if (current != null && app.version < current) {
-            showModal("无法更新网页应用", details + "\n\n导入版本不能低于已安装版本。") { _, _ ->
+            showModal("无法更新网页应用", details + "\n\n导入版本不能低于已安装版本。") { _ ->
                 discardImport(preview)
             }
             return
@@ -918,7 +1245,7 @@ class MainActivity : Activity() {
             app.version -> "覆盖"
             else -> "更新"
         }
-        showModal("确认" + action + "网页应用", details, action) { choice, _ ->
+        showModal("确认" + action + "网页应用", details, action) { choice ->
             if (choice == "accept") {
                 pendingImport = null
                 progress("正在" + action + "网页应用…")
@@ -937,13 +1264,13 @@ class MainActivity : Activity() {
         if (older != null) {
             val detail = older.app.name + "在备份中的版本是 " + older.app.version +
                 "，低于已安装版本 " + older.installedVersion + "。此备份无法恢复。"
-            showModal("无法恢复备份", detail) { _, _ -> discardImport(preview) }
+            showModal("无法恢复备份", detail) { _ -> discardImport(preview) }
             return
         }
         val count = preview.apps.size
         val dataCount = preview.values.length()
         val detail = "备份包含 " + count + " 个应用的文件资源和 " + dataCount + " 个应用的数据记录。同一 ID 的内容会按备份覆盖。"
-        showModal("确认恢复备份", detail, "恢复") { action, _ ->
+        showModal("确认恢复备份", detail, "恢复") { action ->
             if (action == "accept") {
                 pendingImport = null
                 progress("正在恢复备份…")
@@ -985,7 +1312,10 @@ class MainActivity : Activity() {
         nextImport()
     }
 
-    private enum class ImportSource { LOCAL, EXTERNAL, RESTORE }
+    private enum class ImportSource { LOCAL, EXTERNAL }
+    private enum class LocalTransfer(val title: String) {
+        PACKAGE("应用包"), DATA("用户数据"), BOTH("应用包＋用户数据")
+    }
     private class WebInput(val view: WebView, val callback: ValueCallback<Array<Uri>>)
 
     private sealed interface Incoming {
@@ -1027,13 +1357,21 @@ class MainActivity : Activity() {
         failure: (String) -> Unit = ::operationFailed,
         abandoned: ((T) -> Unit)? = null,
         success: (T) -> Unit
+    ) = runWork(io, task, failure, abandoned, success)
+
+    private fun <T> runWork(
+        worker: Executor,
+        task: () -> T,
+        failure: (String) -> Unit,
+        abandoned: ((T) -> Unit)? = null,
+        success: (T) -> Unit
     ) {
-        io.execute {
+        worker.execute {
             try {
                 val value = task()
                 runOnUiThread {
                     if (!isDestroyed) success(value)
-                    else if (abandoned != null) io.execute { abandoned(value) }
+                    else if (abandoned != null) worker.execute { abandoned(value) }
                 }
             }
             catch (e: Exception) {
@@ -1054,10 +1392,10 @@ class MainActivity : Activity() {
 
     companion object {
         private val io = Executors.newSingleThreadExecutor()
+        private val cloudIo = Executors.newSingleThreadExecutor()
         private var runningRootPrepared = false
         private const val IMPORT_REQUEST = 101
         private const val EXPORT_REQUEST = 102
-        private const val RESTORE_REQUEST = 103
         private const val EXTERNAL_IMPORT_REQUEST = 105
         private const val WEB_INPUT_REQUEST = 106
     }

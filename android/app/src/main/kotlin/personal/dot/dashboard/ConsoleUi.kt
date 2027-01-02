@@ -93,6 +93,10 @@ internal object AppIcons {
         image.tag = key
         image.scaleType = ImageView.ScaleType.FIT_CENTER
         image.setPadding(0, 0, 0, 0)
+        image.background = if (app.id == GITHUB_APP_ID) android.graphics.drawable.GradientDrawable().apply {
+            setColor(android.graphics.Color.WHITE)
+            cornerRadius = context.px(4).toFloat()
+        } else null
         image.imageTintList = null
         val cached = cache.get(key)
         if (cached != null) {

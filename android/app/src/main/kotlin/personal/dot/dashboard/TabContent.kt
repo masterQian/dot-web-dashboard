@@ -2,9 +2,15 @@ package personal.dot.dashboard
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.DashPathEffect
 import android.graphics.Paint
+import android.text.TextPaint
+import android.text.TextUtils
+import android.os.SystemClock
+import android.view.DragEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.webkit.WebView
 import com.google.android.material.R as MaterialR
@@ -13,8 +19,12 @@ internal class TabContent(
     context: Context,
     initialFraction: Float,
     private val onFocusPane: (right: Boolean) -> Unit,
-    private val onResize: (Float) -> Unit
+    private val onResize: (Float) -> Unit,
+    private val onSinglePane: () -> Unit,
+    private val dropPlan: (String, Boolean) -> DropHint?,
+    private val onDropTab: (String, Boolean) -> Unit
 ) : ViewGroup(context) {
+    data class DropHint(val right: Boolean, val title: String, val fullWidth: Boolean = false)
     private var left: View? = null
     private var right: View? = null
     private var split = false
@@ -22,10 +32,26 @@ internal class TabContent(
     private var splitX = 0
     private var dragStart = 0f
     private var dragSplitX = 0
+    private var dividerPreview: Float? = null
+    private var lastTap = 0L
+    private var hint: DropHint? = null
+    private val overlay = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val hintOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = context.role(androidx.appcompat.R.attr.colorPrimary)
+        strokeWidth = context.px(2).toFloat()
+        pathEffect = DashPathEffect(floatArrayOf(context.px(6).toFloat(), context.px(4).toFloat()), 0f)
+    }
+    private val hintText = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = context.role(MaterialR.attr.colorOnPrimaryContainer)
+        textAlign = Paint.Align.CENTER
+        textSize = context.px(16).toFloat()
+    }
     private val divider = object : View(context) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
         override fun onDraw(canvas: Canvas) {
+            if (dividerPreview != null) return
             val center = width / 2f
             paint.color = context.role(MaterialR.attr.colorOutlineVariant)
             canvas.drawRect(center - 1f, 0f, center + 1f, height.toFloat(), paint)
@@ -37,7 +63,7 @@ internal class TabContent(
         }
     }.apply {
         visibility = GONE
-        contentDescription = "拖动调整左右栏宽度"
+        contentDescription = "拖动调整左右栏宽度，双击退出双栏"
         isFocusable = true
         setOnTouchListener { _, event ->
             when (event.actionMasked) {
@@ -51,21 +77,34 @@ internal class TabContent(
                     val minimum = minimumFraction(paneWidth)
                     val target = (dragSplitX + event.rawX - dragStart)
                         .coerceIn(paneWidth * minimum, paneWidth * (1f - minimum))
-                    translationX = target - splitX
+                    dividerPreview = target
+                    invalidate()
+                    this@TabContent.invalidate()
                 }
                 MotionEvent.ACTION_UP -> {
                     val paneWidth = this@TabContent.width.coerceAtLeast(1)
-                    translationX = 0f
-                    resize((dragSplitX + event.rawX - dragStart) / paneWidth)
-                    onResize(fraction)
+                    val moved = kotlin.math.abs(event.rawX - dragStart) > ViewConfiguration.get(context).scaledTouchSlop
+                    clearDividerPreview()
+                    if (moved) {
+                        lastTap = 0L
+                        resize((dragSplitX + event.rawX - dragStart) / paneWidth)
+                        onResize(fraction)
+                    } else {
+                        val now = SystemClock.uptimeMillis()
+                        if (lastTap != 0L && now - lastTap <= ViewConfiguration.getDoubleTapTimeout()) {
+                            lastTap = 0L
+                            onSinglePane()
+                        } else lastTap = now
+                    }
                 }
-                MotionEvent.ACTION_CANCEL -> translationX = 0f
+                MotionEvent.ACTION_CANCEL -> clearDividerPreview()
             }
             true
         }
         setOnKeyListener { _, key, event ->
             if (event.action != android.view.KeyEvent.ACTION_DOWN) false
             else when (key) {
+                android.view.KeyEvent.KEYCODE_ENTER -> { onSinglePane(); true }
                 android.view.KeyEvent.KEYCODE_DPAD_LEFT, android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> {
                     resize(fraction + if (key == android.view.KeyEvent.KEYCODE_DPAD_LEFT) -.05f else .05f)
                     onResize(fraction)
@@ -78,6 +117,62 @@ internal class TabContent(
 
     init {
         addView(divider, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+    }
+
+    override fun dispatchDragEvent(event: DragEvent): Boolean {
+        val drag = event.localState as? BrowserTabs.DraggedTab ?: return super.dispatchDragEvent(event)
+        when (event.action) {
+            DragEvent.ACTION_DRAG_LOCATION -> showHint(dropPlan(drag.id, event.x >= splitX))
+            DragEvent.ACTION_DROP -> {
+                val side = event.x >= splitX
+                showHint(null)
+                if (dropPlan(drag.id, side) != null) onDropTab(drag.id, side)
+            }
+            DragEvent.ACTION_DRAG_EXITED, DragEvent.ACTION_DRAG_ENDED -> showHint(null)
+        }
+        return true
+    }
+
+    private fun clearDividerPreview() {
+        dividerPreview = null
+        divider.invalidate()
+        invalidate()
+    }
+
+    private fun showHint(value: DropHint?) {
+        if (hint == value) return
+        hint = value
+        invalidate()
+    }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        super.dispatchDraw(canvas)
+        dividerPreview?.let { x ->
+            overlay.color = context.role(androidx.appcompat.R.attr.colorPrimary)
+            val thickness = context.px(2).toFloat()
+            canvas.drawRect(x - thickness, 0f, x + thickness, height.toFloat(), overlay)
+        }
+        val target = hint ?: return
+        val boundary = if (split) splitX.toFloat() else width / 2f
+        val left = if (target.right && !target.fullWidth) boundary else 0f
+        val right = if (target.right || target.fullWidth) width.toFloat() else boundary
+        val primary = context.role(androidx.appcompat.R.attr.colorPrimary)
+        overlay.color = primary
+        overlay.alpha = 63
+        canvas.drawRect(left, 0f, right, height.toFloat(), overlay)
+        overlay.color = context.role(MaterialR.attr.colorPrimaryContainer)
+        val centerX = (left + right) / 2
+        val centerY = height / 2f
+        val margin = context.px(12).toFloat()
+        val halfWidth = minOf(context.px(125).toFloat(), (right - left) / 2 - margin).coerceAtLeast(0f)
+        val halfHeight = minOf(context.px(36).toFloat(), centerY - margin).coerceAtLeast(0f)
+        val radius = context.px(10).toFloat()
+        canvas.drawRoundRect(centerX - halfWidth, centerY - halfHeight, centerX + halfWidth, centerY + halfHeight,
+            radius, radius, overlay)
+        canvas.drawRoundRect(centerX - halfWidth, centerY - halfHeight, centerX + halfWidth, centerY + halfHeight,
+            radius, radius, hintOutline)
+        val title = TextUtils.ellipsize(target.title, hintText, (2 * (halfWidth - margin)).coerceAtLeast(0f), TextUtils.TruncateAt.END)
+        canvas.drawText(title.toString(), centerX, centerY - (hintText.ascent() + hintText.descent()) / 2, hintText)
     }
 
     fun attach(page: View) {

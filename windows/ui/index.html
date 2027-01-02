@@ -10,20 +10,16 @@
 </head>
 <body>
   <header id="toolbar" class="toolbar">
-    <button id="home" class="quiet" aria-label="返回控制台">Dot 控制台</button>
+    <button id="home" class="quiet" aria-label="返回控制台" title="返回控制台"><img src="dot-icon.png" alt="" draggable="false"></button>
     <nav id="tabs" aria-label="打开的标签页"></nav>
     <output id="notice" role="status"></output>
-    <button id="back" class="quiet" title="当前标签后退" aria-label="网页后退">←</button>
     <button id="reload" class="quiet" title="刷新当前标签" aria-label="刷新网页">↻</button>
-    <button id="split" class="quiet" aria-label="双栏选项">双栏</button>
   </header>
   <main id="library">
     <div class="tools">
       <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" aria-label="搜索应用" placeholder="搜索应用"></label>
       <button id="import" class="primary">导入文件</button>
       <button id="link">导入网页</button>
-      <button id="export">导出备份</button>
-      <button id="restore">恢复备份</button>
     </div>
     <div class="filters">
       <nav id="filters" aria-label="筛选应用"></nav>

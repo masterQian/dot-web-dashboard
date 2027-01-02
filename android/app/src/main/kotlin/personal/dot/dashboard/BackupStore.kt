@@ -123,7 +123,19 @@ internal class BackupStore(private val packages: PackageStore, private val data:
         }
     }
 
-    sealed interface Import : Closeable
+    sealed interface Import : Closeable {
+        fun requireSingleApp(expected: String?) {
+            val ids = when (this) {
+                is Install -> listOf(pending.app.id)
+                is Restore -> apps.map { it.app.id }
+            }
+            val id = ids.singleOrNull() ?: throw IOException("请选择单个应用的 .destiny 包。")
+            if (expected != null && expected != id) throw IOException("此 .destiny 包属于其他应用。")
+            if (this is Restore && values.keys().asSequence().any { it != id }) {
+                throw IOException("备份中包含其他应用的数据。")
+            }
+        }
+    }
     class Install(val pending: PackageStore.PendingInstall) : Import {
         override fun close() = pending.close()
     }
