@@ -32,13 +32,16 @@ import java.net.URL
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.zip.ZipFile
 
 @androidx.annotation.OptIn(UnstableApi::class)
 internal class WebDownloads(
     private val activity: Activity,
     private val canStart: (WebView) -> Boolean,
     private val notify: (String) -> Unit,
-    initialPickerOpen: Boolean
+    initialPickerOpen: Boolean,
+    private val prepareApp: (File) -> PackageStore.PendingInstall,
+    private val openInstall: (BackupStore.Install) -> Unit
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private var transfer: Transfer? = null
@@ -257,15 +260,21 @@ internal class WebDownloads(
         saving = true
         io.execute {
             val result = runCatching { download(URL(url), userAgent, disposition, mime) }
-                .getOrElse { failure("网络文件下载失败：" + (it.message ?: "连接异常")) }
+                .getOrElse { NetworkResult.Saved(failure("网络文件下载失败：" + (it.message ?: "连接异常"))) }
             handler.post {
                 saving = false
-                if (!closed) showResult(result)
+                when (result) {
+                    is NetworkResult.Saved -> if (!closed) showResult(result.status)
+                    is NetworkResult.App -> {
+                        if (closed) io.execute(result.preview::close)
+                        else openInstall(result.preview)
+                    }
+                }
             }
         }
     }
 
-    private fun download(initial: URL, agent: String, disposition: String?, mime: String?): JSONObject {
+    private fun download(initial: URL, agent: String, disposition: String?, mime: String?): NetworkResult {
         var url = initial
         repeat(10) {
             if (url.protocol !in setOf("http", "https") || url.userInfo != null || url.host.isBlank() ||
@@ -290,13 +299,48 @@ internal class WebDownloads(
                     val suggested = URLUtilCompat.getFilenameFromContentDisposition(header.orEmpty())
                         ?: Uri.parse(url.toString()).lastPathSegment.orEmpty()
                     val type = mimeType(connection.contentType ?: mime.orEmpty(), suggested)
-                    return connection.inputStream.use { saveToDownloads(fileName(suggested, type), type, it) }
+                    return connection.inputStream.buffered().use { source ->
+                        val name = fileName(suggested, type)
+                        source.mark(4)
+                        val zip = source.read() == 0x50 && source.read() == 0x4b &&
+                            source.read() == 0x03 && source.read() == 0x04
+                        source.reset()
+                        if (zip && connection.contentLengthLong <= Formats.MAX_APP_ARCHIVE) {
+                            inspectDownload(name, type, source)
+                        } else {
+                            NetworkResult.Saved(saveToDownloads(name, type, source))
+                        }
+                    }
                 }
             } finally {
                 connection.disconnect()
             }
         }
         throw IOException("下载重定向次数过多。")
+    }
+
+    private fun inspectDownload(name: String, type: String, source: InputStream): NetworkResult {
+        val archive = File.createTempFile("web-download-", ".zip", activity.cacheDir)
+        try {
+            archive.outputStream().use { Formats.copy(source, it, MAX_FILE) }
+            val app = if (archive.length() <= Formats.MAX_APP_ARCHIVE) {
+                try {
+                    val hasManifest = ZipFile(archive).use { it.getEntry(Formats.MANIFEST)?.isDirectory == false }
+                    if (hasManifest) prepareApp(archive) else null
+                } catch (_: IOException) {
+                    null
+                }
+            } else null
+            return if (app != null) NetworkResult.App(BackupStore.Install(app))
+            else NetworkResult.Saved(archive.inputStream().use { saveToDownloads(name, type, it) })
+        } finally {
+            archive.delete()
+        }
+    }
+
+    private sealed interface NetworkResult {
+        class Saved(val status: JSONObject) : NetworkResult
+        class App(val preview: BackupStore.Install) : NetworkResult
     }
 
     private fun saveToDownloads(name: String, type: String, source: InputStream): JSONObject {

@@ -186,13 +186,16 @@ internal class DashboardPage(
 
     fun render(apps: List<AppPackage>, activeTabs: Set<String>, busy: Boolean) {
         val changed = catalog != apps
-        val changedRunning = running != activeTabs
+        val previousRunning = running
+        if (!changed && previousRunning == activeTabs && blocked == busy) return
         catalog = apps
         running = activeTabs
         blocked = busy
         controls.forEach { it.isEnabled = !busy }
         if (changed) updateCards()
-        else if (changedRunning && adapter.items.isNotEmpty()) adapter.notifyItemRangeChanged(0, adapter.items.size)
+        if (previousRunning != activeTabs) adapter.items.forEachIndexed { position, app ->
+            if ((app.id in previousRunning) != (app.id in activeTabs)) adapter.notifyItemChanged(position)
+        }
     }
 
     private fun updateCards() {

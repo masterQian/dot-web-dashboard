@@ -6,6 +6,7 @@ import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.LinearLayout
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -22,10 +23,13 @@ internal class BrowserTabs(
     private val cards = Cards()
     private val row = LinearLayoutManager(context, HORIZONTAL, false)
     private var active: String? = null
+    private var left: String? = null
+    private var right: String? = null
 
     init {
         layoutManager = row
         adapter = cards
+        itemAnimator = null
         isHorizontalScrollBarEnabled = true
         clipToPadding = false
         setPadding(context.px(2), 0, context.px(8), 0)
@@ -35,15 +39,35 @@ internal class BrowserTabs(
         }, { reorder(cards.items.map(AppPackage::id)) })
     }
 
-    fun render(apps: List<AppPackage>, active: String?) {
-        if (cards.items == apps && this.active == active) return
+    fun render(apps: List<AppPackage>, active: String?, left: String?, right: String?) {
+        val previousActive = this.active
+        val affected = setOfNotNull(previousActive, active, this.left, this.right, left, right)
+        val stateChanged = previousActive != active || this.left != left || this.right != right
         this.active = active
-        cards.items.clear()
-        cards.items.addAll(apps)
-        cards.notifyDataSetChanged()
+        this.left = left
+        this.right = right
+        if (cards.items != apps) {
+            val previous = cards.items.toList()
+            val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+                override fun getOldListSize() = previous.size
+                override fun getNewListSize() = apps.size
+                override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int) =
+                    previous[oldItemPosition].id == apps[newItemPosition].id
+                override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int) =
+                    previous[oldItemPosition] == apps[newItemPosition]
+            })
+            cards.items.clear()
+            cards.items.addAll(apps)
+            diff.dispatchUpdatesTo(cards)
+        }
+        if (stateChanged) apps.forEachIndexed { index, app ->
+            if (app.id in affected) cards.notifyItemChanged(index, PANE_STATE)
+        }
+        if (previousActive == active) return
         val selected = apps.indexOfFirst { it.id == active }
         if (selected >= 0) post {
-            if (selected !in row.findFirstCompletelyVisibleItemPosition()..row.findLastCompletelyVisibleItemPosition()) {
+            if (this.active == active && cards.items.getOrNull(selected)?.id == active &&
+                selected !in row.findFirstCompletelyVisibleItemPosition()..row.findLastCompletelyVisibleItemPosition()) {
                 smoothScrollToPosition(selected)
             }
         }
@@ -65,6 +89,10 @@ internal class BrowserTabs(
                 }
             })
         override fun onBindViewHolder(holder: Tab, position: Int) = holder.bind(items[position])
+        override fun onBindViewHolder(holder: Tab, position: Int, payloads: MutableList<Any>) {
+            if (payloads.isNotEmpty() && payloads.all { it == PANE_STATE }) holder.bindPane(items[position])
+            else holder.bind(items[position])
+        }
     }
 
     private inner class Tab(private val card: MaterialCardView) : ViewHolder(card) {
@@ -90,17 +118,30 @@ internal class BrowserTabs(
         }
 
         fun bind(app: AppPackage) {
-            val selected = app.id == active
-            card.isSelected = selected
-            card.setCardBackgroundColor(context.role(if (selected) MaterialR.attr.colorSecondaryContainer
-                else MaterialR.attr.colorSurfaceContainer))
-            title.setTextColor(context.role(if (selected) MaterialR.attr.colorOnSecondaryContainer
-                else MaterialR.attr.colorOnSurface))
-            title.text = app.name
+            bindPane(app)
             AppIcons.bind(icon, app, 20)
             dismiss.contentDescription = "关闭 " + app.name
             card.setOnClickListener { select(app.id) }
             dismiss.setOnClickListener { close(app.id) }
         }
+
+        fun bindPane(app: AppPackage) {
+            val selected = app.id == active
+            val pane = when (app.id) {
+                left -> "左"
+                right -> "右"
+                else -> null
+            }
+            card.isSelected = selected
+            card.setCardBackgroundColor(context.role(if (selected) MaterialR.attr.colorSecondaryContainer
+                else if (pane != null) MaterialR.attr.colorSurfaceContainerHighest else MaterialR.attr.colorSurfaceContainer))
+            title.setTextColor(context.role(if (selected) MaterialR.attr.colorOnSecondaryContainer
+                else MaterialR.attr.colorOnSurface))
+            title.text = if (pane == null) app.name else "$pane · ${app.name}"
+        }
+    }
+
+    private companion object {
+        const val PANE_STATE = "paneState"
     }
 }

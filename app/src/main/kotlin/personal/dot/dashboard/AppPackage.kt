@@ -18,8 +18,10 @@ internal data class AppPackage(
     private val manifest: JSONObject,
     val link: String? = null,
     val builtIn: Boolean = false,
-    val pwaId: String? = null
+    val pwaId: String? = null,
+    val iconModifiedAt: Long = 0L
 ) {
+    val canRename: Boolean get() = link != null && pwaId == null && !builtIn
     val kind: String
         get() = when {
             builtIn -> "builtIn"
@@ -33,7 +35,8 @@ internal data class AppPackage(
         manifest.keys().forEach { key -> fields.put(key, manifest.get(key)) }
         fields.put("id", id).put("name", name).put("version", version).put("entry", entry).put("icon", icon)
         if (link != null || builtIn) fields.remove("entry")
-        if (builtIn) fields.put("implementation", "Android 原生")
+        if (builtIn) fields.put("implementation", if (link == null) "Android 原生" else "在线网页")
+        if (link != null) fields.put("url", link)
         return JSONObject().put("manifest", fields)
     }
 
@@ -43,6 +46,12 @@ internal data class AppPackage(
 
         fun native(id: String, name: String, version: Int, icon: String): AppPackage =
             AppPackage(id, name, version, "", icon, null, JSONObject(), builtIn = true)
+
+        fun displayName(input: String): String {
+            val name = input.trim()
+            if (name.isEmpty() || name.length > 80 || name.any(Char::isISOControl)) throw IOException("请输入 1 至 80 个字符的名称。")
+            return name
+        }
 
         fun website(input: String): String {
             val value = input.trim()
@@ -99,8 +108,7 @@ internal data class AppPackage(
             val json = File(root, Formats.MANIFEST).inputStream().use { Formats.json(Formats.read(it, 16 * 1024)) }
             if (Formats.integer(json, "manifestVersion") != 1) throw IOException("当前控制台不支持此清单版本")
             val id = Formats.id(Formats.string(json, "id"))
-            val name = Formats.string(json, "name").trim()
-            if (name.isEmpty() || name.length > 80 || name.any(Char::isISOControl)) throw IOException("应用名称无效")
+            val name = displayName(Formats.string(json, "name"))
             val version = Formats.integer(json, "version")
             val entry = Formats.path(Formats.string(json, "entry"))
             val lower = entry.lowercase(Locale.ROOT)
@@ -126,7 +134,8 @@ internal data class AppPackage(
                 } else if (id != linkId(url) && id != legacyLinkId(url)) throw IOException("网页链接包的应用 ID 无效")
                 url
             } else null
-            return AppPackage(id, name, version, entry, icon, root, json, link, pwaId = pwaId)
+            return AppPackage(id, name, version, entry, icon, root, json, link, pwaId = pwaId,
+                iconModifiedAt = image.lastModified())
         }
     }
 }

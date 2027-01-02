@@ -89,7 +89,7 @@ internal object AppIcons {
         val context = image.context
         val pixels = context.px(size)
         val file = app.root?.let { File(it, app.icon) }
-        val key = (file?.absolutePath ?: app.icon) + "#" + (file?.lastModified() ?: 0L) + "#" + pixels
+        val key = (file?.absolutePath ?: app.icon) + "#" + app.iconModifiedAt + "#" + pixels
         image.tag = key
         image.scaleType = ImageView.ScaleType.FIT_CENTER
         image.setPadding(0, 0, 0, 0)
@@ -107,7 +107,9 @@ internal object AppIcons {
                 if (app.icon.endsWith(".svg", ignoreCase = true)) {
                     (file?.inputStream() ?: assets.open(app.icon)).use { svg(it, pixels) }
                 } else {
-                    raster(ImageDecoder.createSource(requireNotNull(file)), pixels)
+                    val source = if (file == null) ImageDecoder.createSource(assets, app.icon)
+                    else ImageDecoder.createSource(file)
+                    raster(source, pixels)
                 }
             }.getOrNull()
             if (bitmap != null) main.post {

@@ -23,6 +23,7 @@ internal class PackageStore(files: File, builtIns: List<AppPackage>) {
     private val transaction = File(files, "library-transaction")
     private val builtIns = builtIns.associateBy(AppPackage::id)
 
+    @Synchronized
     fun get(id: String): AppPackage? {
         builtIns[id]?.let { return it }
         val dir = File(packages, Formats.id(id))
@@ -52,7 +53,8 @@ internal class PackageStore(files: File, builtIns: List<AppPackage>) {
         val id = pwa?.let { AppPackage.pwaPackageId(it.id) } ?: AppPackage.linkId(url)
         val existing = get(id) ?: if (pwa == null) get(AppPackage.legacyLinkId(url)) else null
         val iconName = if (image == null) "link.svg" else "icon.png"
-        val manifest = AppPackage.linkManifest(url, pwa?.title ?: website.title, iconName, existing?.id ?: id)
+        val title = pwa?.title ?: existing?.name ?: website.title
+        val manifest = AppPackage.linkManifest(url, title, iconName, existing?.id ?: id)
         if (pwa != null) manifest.put("pwaId", pwa.id).put("pwaScope", pwa.scope)
         val work = File(staging, UUID.randomUUID().toString())
         val site = File(work, "site")
@@ -71,19 +73,39 @@ internal class PackageStore(files: File, builtIns: List<AppPackage>) {
         }
     }
 
-    fun prepare(input: InputStream): PendingInstall {
+    @Synchronized
+    fun renameLink(id: String, name: String): AppPackage {
+        val app = get(id) ?: throw IOException("应用未安装")
+        if (!app.canRename) throw IOException("只有网页链接可以改名。")
+        val title = AppPackage.displayName(name)
+        if (title == app.name) return app
+        val manifest = app.details().getJSONObject("manifest").put("entry", app.entry).put("name", title)
+        val file = AtomicFile(File(requireNotNull(app.root), Formats.MANIFEST))
+        Formats.atomicWrite(file, manifest.toString().toByteArray(Charsets.UTF_8))
+        return requireNotNull(get(id))
+    }
+
+    fun prepare(input: InputStream): PendingInstall = prepare { work ->
+        val archive = File(work, "input.zip")
+        archive.outputStream().use { Formats.copy(input, it, Formats.MAX_APP_ARCHIVE) }
+        archive
+    }
+
+    fun prepare(archive: File): PendingInstall = prepare { archive }
+
+    private fun prepare(archiveFile: (File) -> File): PendingInstall {
         val expiresBefore = System.currentTimeMillis() - 24L * 60 * 60 * 1000
         staging.listFiles(File::isDirectory).orEmpty().filter { it.lastModified() < expiresBefore }
             .forEach { it.deleteRecursively() }
         val work = File(staging, UUID.randomUUID().toString())
         Formats.mkdir(work)
         try {
-            val archive = File(work, "input.zip")
-            archive.outputStream().use { Formats.copy(input, it, 128L * Formats.MIB) }
+            val archive = archiveFile(work)
+            if (archive.length() > Formats.MAX_APP_ARCHIVE) throw IOException("网页应用包超过大小限制")
             val extracted = File(work, "site")
             Formats.mkdir(extracted)
             unzip(archive, extracted)
-            archive.delete()
+            if (archive.parentFile == work) archive.delete()
             if (!File(extracted, Formats.MANIFEST).isFile) throw IOException("ZIP 根目录缺少 " + Formats.MANIFEST)
 
             val candidate = AppPackage.read(extracted)
@@ -164,6 +186,7 @@ internal class PackageStore(files: File, builtIns: List<AppPackage>) {
         replace(mapOf(id to null), data) { data.remove(id) }
     }
 
+    @Synchronized
     private fun replace(replacements: Map<String, AppPackage?>, data: DataStore, saveData: () -> Unit) {
         recover(data)
         if (replacements.isEmpty()) {
@@ -208,6 +231,7 @@ internal class PackageStore(files: File, builtIns: List<AppPackage>) {
         clearTransaction()
     }
 
+    @Synchronized
     fun recover(data: DataStore) {
         if (!transaction.exists()) return
         val changesFile = File(transaction, "changes")

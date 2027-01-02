@@ -8,13 +8,17 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.provider.DocumentsContract
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.webkit.WebView
-import android.widget.FrameLayout
+import android.webkit.MimeTypeMap
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient.FileChooserParams
 import android.widget.LinearLayout
 import android.widget.Toast
+import androidx.appcompat.widget.PopupMenu
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -37,7 +41,7 @@ class MainActivity : Activity() {
     private lateinit var builtIns: BuiltInApps
     private lateinit var consoleTheme: ConsoleTheme
     private lateinit var dialogs: ConsoleDialogs
-    private lateinit var content: FrameLayout
+    private lateinit var content: TabContent
     private lateinit var bar: LinearLayout
     private lateinit var tabStrip: BrowserTabs
     private lateinit var homeView: DashboardPage
@@ -45,24 +49,33 @@ class MainActivity : Activity() {
     private val tabs = ArrayList<Tab>()
     private var tabLoading = false
     private var libraryReady = false
-    private var requestedTab: Tab? = null
-    private var activeTab: Tab? = null
-
-    private val currentView: View get() = activeTab?.page ?: homeView
-    private val currentApp: AppPackage? get() = activeTab?.app
-    @Volatile
+    private var leftTab: Tab? = null
+    private var rightTab: Tab? = null
+    private var rightFocused = false
+    private var showingHome = true
+    private var chooseForRight = false
+    private val activeTab: Tab? get() = if (showingHome) null else if (rightFocused) rightTab else leftTab
     private var catalog = emptyList<AppPackage>()
+        set(value) {
+            field = value
+            appsById = value.associateBy(AppPackage::id)
+            updateAppOrder()
+        }
+    private var appsById = emptyMap<String, AppPackage>()
+    private var orderedApps = emptyList<AppPackage>()
     private var busy = false
     private val imports = ArrayDeque<Incoming>()
     private var pendingImport: BackupStore.Import? = null
     private var modal: JSONObject? = null
     private var modalAction: ((String, Boolean) -> Unit)? = null
+    private var modalInputAction: ((String) -> Unit)? = null
     private var modalSerial = 0
     private var modalIcon: Bitmap? = null
     private var websiteProbe: WebsiteProbe? = null
     private var exportId: String? = null
     private var exportData = true
     private var pickerOpen = false
+    private var webInput: WebInput? = null
     private var importLinkPending = false
     private var order = emptyList<String>()
 
@@ -73,13 +86,16 @@ class MainActivity : Activity() {
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         builtIns = BuiltInApps(this, getPreferences(MODE_PRIVATE), consoleTheme)
-        dialogs = ConsoleDialogs(this, consoleTheme.dark, { id -> catalog.firstOrNull { it.id == id } }, ::respondToModal)
+        dialogs = ConsoleDialogs(this, consoleTheme.dark, { id -> appsById[id] }, ::respondToModal)
         packages = PackageStore(filesDir, builtIns.entries)
         data = DataStore(filesDir)
         backups = BackupStore(packages, data, cacheDir)
-        webDownloads = WebDownloads(this, { view -> !pickerOpen && view === currentView },
-            { text -> if (currentApp != null) toast(text) },
-            state?.getBoolean("webExportPickerOpen") ?: false)
+        webDownloads = WebDownloads(this, { view -> !pickerOpen && content.isShowing(view) },
+            ::toast,
+            state?.getBoolean("webExportPickerOpen") ?: false, packages::prepare) { preview ->
+            imports.addLast(Incoming.Download(preview))
+            nextImport()
+        }
         exportId = state?.getString("exportId")
         exportData = state?.getBoolean("exportData", true) ?: true
         pickerOpen = state?.getBoolean("pickerOpen") ?: false
@@ -93,7 +109,6 @@ class MainActivity : Activity() {
         applyBars()
         initializeHome()
         if (state == null) acceptIncomingIntent(intent)
-        else requestedTab = tabs.firstOrNull { it.id == state.getString("app") }
         nextImport()
     }
 
@@ -104,7 +119,8 @@ class MainActivity : Activity() {
     }
 
     override fun onSaveInstanceState(state: Bundle) {
-        state.putString("app", currentApp?.id)
+        saveWorkspace()
+        if (routeSavePending) saveTabs()
         state.putString("exportId", exportId)
         state.putBoolean("exportData", exportData)
         state.putBoolean("pickerOpen", pickerOpen)
@@ -133,8 +149,12 @@ class MainActivity : Activity() {
         websiteProbe?.close()
         dialogs.close()
         webDownloads.close()
+        if (routeSavePending) saveTabs()
         pendingImport?.let { preview -> io.execute(preview::close) }
         pendingImport = null
+        val downloads = imports.filterIsInstance<Incoming.Download>()
+        imports.clear()
+        if (downloads.isNotEmpty()) io.execute { downloads.forEach { it.preview.close() } }
         for (tab in tabs) {
             tab.closed = true
             tab.page?.let(::disposeView)
@@ -146,11 +166,12 @@ class MainActivity : Activity() {
 
     @Deprecated("Handled through the Activity back callback on supported versions.")
     override fun onBackPressed() {
-        if (currentApp != null) {
-            val web = currentView as? WebView
+        if (modal != null) respondToModal(modal?.optInt("token") ?: 0, "cancel", false)
+        else if (!showingHome) {
+            val web = activeTab?.page as? WebView
             if (web?.canGoBack() == true) web.goBack() else selectTab(null)
         }
-        else if (modal != null) respondToModal(modal?.optInt("token") ?: 0, "cancel", false)
+        else if (chooseForRight) leftTab?.let(::selectTab)
         else if (!busy) super.onBackPressed()
     }
 
@@ -180,10 +201,22 @@ class MainActivity : Activity() {
             setOnClickListener { selectTab(null) }
         }
         tabStrip = BrowserTabs(this, ::selectById, ::closeTab, ::reorderTabs)
+        val split = iconButton(R.drawable.ic_split_view, "双栏选项").apply {
+            setOnClickListener { showSplitMenu(it) }
+        }
         bar.addView(home, LinearLayout.LayoutParams(dp(48), dp(52)))
         bar.addView(tabStrip, LinearLayout.LayoutParams(0, dp(52), 1f))
+        bar.addView(split, LinearLayout.LayoutParams(dp(48), dp(52)))
         bar.visibility = View.GONE
-        content = FrameLayout(this)
+        content = TabContent(this, getPreferences(MODE_PRIVATE).getFloat("paneFraction", .5f), { right ->
+            if (rightFocused != right) {
+                rightFocused = right
+                saveWorkspace()
+                renderTabs()
+            }
+        }, { fraction ->
+            getPreferences(MODE_PRIVATE).edit().putFloat("paneFraction", fraction).apply()
+        })
         root.addView(bar, LinearLayout.LayoutParams(-1, -2))
         root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
@@ -195,8 +228,8 @@ class MainActivity : Activity() {
         homeView = DashboardPage(this, version, ::homeAction, ::openApp, { id ->
             if (!busy && modal == null) catalog.firstOrNull { it.id == id }?.let(::appMenu)
         }, ::reorderApps)
-        attachPage(homeView)
-        homeView.resetSearchFocus()
+        content.attach(homeView)
+        content.show(homeView, null, false)
         runIo({
             if (!runningRootPrepared) {
                 File(filesDir, "running").deleteRecursively()
@@ -206,7 +239,19 @@ class MainActivity : Activity() {
             packages.list()
         }) { apps ->
             catalog = apps
+            val removedTabs = tabs.removeAll { it.id !in appsById }
+            if (leftTab?.id !in appsById) {
+                leftTab = rightTab?.takeIf { it.id in appsById }
+                rightTab = null
+            } else if (rightTab?.id !in appsById) rightTab = null
+            if (rightTab == null) rightFocused = false
+            if (leftTab == null) showingHome = true
             libraryReady = true
+            if (removedTabs) {
+                saveTabs()
+                saveWorkspace()
+            }
+            renderWorkspace()
             pushCatalog()
             loadNextTab()
         }
@@ -226,35 +271,61 @@ class MainActivity : Activity() {
             if (id.isBlank() || tabs.any { it.id == id }) continue
             tabs.add(Tab(id, item.optString("url").ifBlank { null }))
         }
+        val preferences = getPreferences(MODE_PRIVATE)
+        leftTab = tabs.firstOrNull { it.id == preferences.getString("leftTab", null) }
+        rightTab = tabs.firstOrNull { it !== leftTab && it.id == preferences.getString("rightTab", null) }
+        showingHome = preferences.getBoolean("showingHome", true)
+        rightFocused = rightTab != null && preferences.getBoolean("rightFocused", false)
     }
 
     private fun saveTabs() {
+        content.removeCallbacks(saveRoutes)
+        routeSavePending = false
         val entries = JSONArray()
         for (tab in tabs) entries.put(JSONObject().put("id", tab.id).put("url", tab.route))
         getPreferences(MODE_PRIVATE).edit().putString("openTabs", entries.toString()).apply()
     }
 
+    private var routeSavePending = false
+    private val saveRoutes = Runnable { saveTabs() }
+
+    private fun scheduleTabSave() {
+        if (routeSavePending) return
+        routeSavePending = true
+        content.postDelayed(saveRoutes, 350)
+    }
+
+    private fun saveWorkspace() {
+        getPreferences(MODE_PRIVATE).edit().putString("leftTab", leftTab?.id).putString("rightTab", rightTab?.id)
+            .putBoolean("showingHome", showingHome).putBoolean("rightFocused", rightFocused).apply()
+    }
+
     private fun openApp(id: String) {
-        if (busy || modal != null || catalog.none { it.id == id }) return
+        if (busy || modal != null || id !in appsById) return
         val tab = tabs.firstOrNull { it.id == id } ?: Tab(id).also {
             tabs.add(it)
             saveTabs()
         }
-        if (tab.page != null) selectTab(tab)
-        else {
-            requestedTab = tab
-            loadNextTab()
-        }
+        if (chooseForRight && tab !== leftTab) showOnRight(tab) else selectTab(tab)
     }
 
     private fun loadNextTab() {
-        if (!libraryReady || tabLoading || busy || isDestroyed) return
-        val tab = requestedTab?.takeIf { it.page == null } ?: tabs.firstOrNull { it.page == null } ?: return
+        if (!libraryReady || tabLoading || busy || showingHome || isDestroyed) return
+        val tab = sequenceOf(activeTab, leftTab, rightTab).filterNotNull().firstOrNull { it.page == null } ?: return
+        val app = appsById[tab.id] ?: return
+        if (app.builtIn && app.link == null) {
+            showTabPage(tab, builtIns.createPage(app.id))
+            loadNextTab()
+            return
+        }
+        if (app.link != null) {
+            showWebTab(tab, app)
+            content.postOnAnimation { loadNextTab() }
+            return
+        }
         tabLoading = true
         runIo({
-            packages.get(tab.id)?.let { app ->
-                if (app.builtIn) app else packages.copyForTab(app, File(runningDir, UUID.randomUUID().toString()))
-            }
+            packages.copyForTab(app, File(runningDir, UUID.randomUUID().toString()))
         }, { error ->
             tabLoading = false
             if (!tab.closed) {
@@ -262,87 +333,122 @@ class MainActivity : Activity() {
                 operationFailed("无法打开应用。 " + error)
             }
             loadNextTab()
-        }, { app -> app?.root?.deleteRecursively() }) { app ->
+        }, { snapshot -> snapshot.root?.deleteRecursively() }) { snapshot ->
             tabLoading = false
-            if (app == null || tab.closed) {
-                app?.root?.let { root -> io.execute { root.deleteRecursively() } }
-                if (!tab.closed) closeTab(tab.id)
-                loadNextTab()
-                return@runIo
+            if (tab.closed) {
+                snapshot.root?.let { root -> io.execute { root.deleteRecursively() } }
+            } else {
+                tab.snapshot = snapshot.root
+                showWebTab(tab, snapshot)
             }
-            tab.app = app
-            if (app.builtIn) {
-                showTabPage(tab, builtIns.createPage(app.id))
-                loadNextTab()
-                return@runIo
-            }
-            val local = OfflineWeb(this, app, { text, reply -> storageMessage(tab, text, reply) }, {
-                if (!tab.closed) {
-                    closeTab(tab.id)
-                    operationFailed("「" + app.name + "」的网页渲染进程已退出。")
-                }
-            }, { url ->
-                if (!tab.closed && tab.route != url) {
-                    tab.route = url
-                    saveTabs()
-                }
-            }, webDownloads, { toast("当前页面的下载未能由控制台接管。") })
-            showTabPage(tab, local.view)
-            local.start(tab.route)
-            loadNextTab()
+            content.postOnAnimation { loadNextTab() }
         }
+    }
+
+    private fun showWebTab(tab: Tab, app: AppPackage) {
+        val web = OfflineWeb(this, app, { text, reply -> storageMessage(tab, text, reply) }, {
+            if (!tab.closed) {
+                closeTab(tab.id)
+                operationFailed("「" + app.name + "」的网页渲染进程已退出。")
+            }
+        }, { url ->
+            if (!tab.closed && tab.route != url) {
+                tab.route = url
+                scheduleTabSave()
+            }
+        }, webDownloads, { toast("当前页面的下载未能由控制台接管。") }, ::chooseWebFile)
+        showTabPage(tab, web.view)
+        web.start(tab.route)
     }
 
     private fun showTabPage(tab: Tab, view: View) {
         tab.page = view
-        attachPage(view)
-        hidePage(view)
-        if (requestedTab === tab && !busy && modal == null) selectTab(tab)
-        else {
-            renderTabs()
-            pushCatalog()
-        }
-    }
-
-    private fun attachPage(view: View) {
-        content.addView(view, FrameLayout.LayoutParams(-1, -1))
-    }
-
-    private fun hidePage(view: View) {
-        view.clearFocus()
-        view.visibility = View.INVISIBLE
-        view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-    }
-
-    private fun activatePage(view: View) {
-        view.bringToFront()
-        view.visibility = View.VISIBLE
-        view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
-        if (view === homeView) homeView.resetSearchFocus()
-    }
-
-    private fun selectById(id: String) {
-        tabs.firstOrNull { it.id == id && it.page != null }?.let(::selectTab)
-    }
-
-    private fun selectTab(tab: Tab?) {
-        requestedTab = null
-        if (activeTab !== tab) {
-            hidePage(currentView)
-            activeTab = tab
-            activatePage(currentView)
-        }
-        bar.visibility = if (tab == null) View.GONE else View.VISIBLE
-        renderTabs()
+        content.attach(view)
+        renderWorkspace()
         pushCatalog()
     }
 
+    private fun selectById(id: String) {
+        if (!busy && modal == null) tabs.firstOrNull { it.id == id }?.let(::selectTab)
+    }
+
+    private fun selectTab(tab: Tab?) {
+        chooseForRight = false
+        showingHome = tab == null
+        when {
+            tab == null -> homeView.resetSearchFocus()
+            tab === leftTab -> rightFocused = false
+            tab === rightTab -> rightFocused = true
+            rightFocused -> rightTab = tab
+            else -> leftTab = tab
+        }
+        workspaceChanged()
+    }
+
+    private fun showSplitMenu(anchor: View) {
+        if (busy || modal != null) return
+        val menu = PopupMenu(this, anchor)
+        val choices = tabs.filter { it !== leftTab && it !== rightTab }
+        for (tab in choices) {
+            val app = appsById[tab.id] ?: continue
+            menu.menu.add("右栏打开 " + app.name).setOnMenuItemClickListener {
+                showOnRight(tab)
+                true
+            }
+        }
+        menu.menu.add("从控制台选择右栏应用").setOnMenuItemClickListener {
+            selectTab(null)
+            chooseForRight = true
+            true
+        }
+        if (rightTab != null) {
+            menu.menu.add("交换左右栏").setOnMenuItemClickListener {
+                val left = leftTab
+                leftTab = rightTab
+                rightTab = left
+                rightFocused = !rightFocused
+                workspaceChanged()
+                true
+            }
+            menu.menu.add("退出双栏").setOnMenuItemClickListener {
+                leftTab = activeTab
+                rightTab = null
+                rightFocused = false
+                workspaceChanged()
+                true
+            }
+        }
+        menu.show()
+    }
+
+    private fun showOnRight(tab: Tab) {
+        chooseForRight = false
+        showingHome = false
+        rightTab = tab
+        rightFocused = true
+        workspaceChanged()
+    }
+
+    private fun workspaceChanged() {
+        saveWorkspace()
+        renderWorkspace()
+        loadNextTab()
+    }
+
+    private fun renderWorkspace() {
+        bar.visibility = if (showingHome) View.GONE else View.VISIBLE
+        if (showingHome) content.show(homeView, null, false)
+        else content.show(leftTab?.page, rightTab?.page, rightTab != null)
+        renderTabs()
+    }
+
     private fun renderTabs() {
-        if (bar.visibility == View.VISIBLE) tabStrip.render(tabs.mapNotNull(Tab::app), activeTab?.id)
+        if (!showingHome) tabStrip.render(tabs.mapNotNull { appsById[it.id] }, activeTab?.id,
+            leftTab?.id?.takeIf { rightTab != null }, rightTab?.id)
     }
 
     private fun reorderTabs(ids: List<String>) {
-        val visible = tabs.filter { it.page != null }.associateBy(Tab::id)
+        val visible = tabs.filter { it.id in appsById }.associateBy(Tab::id)
         if (ids.size != visible.size || ids.toSet() != visible.keys) return
         val moved = ids.iterator()
         for (index in tabs.indices) {
@@ -356,50 +462,54 @@ class MainActivity : Activity() {
         val index = tabs.indexOfFirst { it.id == id }
         if (index < 0) return
         val tab = tabs.removeAt(index)
-        if (activeTab === tab) {
-            val replacement = tabs.drop(index).firstOrNull { it.page != null }
-                ?: tabs.take(index).lastOrNull { it.page != null }
-            selectTab(replacement)
+        if (leftTab === tab) {
+            leftTab = rightTab ?: tabs.getOrNull(index) ?: tabs.lastOrNull()
+            rightTab = null
+            if (leftTab == null) showingHome = true
+        } else if (rightTab === tab) {
+            rightTab = null
         }
+        if (rightTab == null) rightFocused = false
         stopTab(tab)
         saveTabs()
-        renderTabs()
+        workspaceChanged()
         pushCatalog()
     }
 
-    private fun suspendTabs(ids: Set<String>): List<Tab> {
-        val replacements = ArrayList<Tab>()
+    private fun reopenTabs(ids: Set<String>, resetRoutes: Set<String> = ids) {
+        var changed = false
         for (index in tabs.indices) {
             val previous = tabs[index]
             if (previous.id !in ids) continue
-            if (activeTab === previous) selectTab(null)
-            val replacement = Tab(previous.id, previous.route)
+            val replacement = Tab(previous.id, previous.route.takeUnless { previous.id in resetRoutes })
             tabs[index] = replacement
-            replacements.add(replacement)
+            if (leftTab === previous) leftTab = replacement
+            if (rightTab === previous) rightTab = replacement
             stopTab(previous)
+            changed = true
         }
-        if (replacements.isNotEmpty()) {
-            renderTabs()
-            pushCatalog()
-        }
-        return replacements
+        if (changed) saveTabs()
+        renderWorkspace()
     }
 
     private fun stopTab(tab: Tab) {
         tab.closed = true
-        if (requestedTab === tab) requestedTab = null
         tab.page?.let(::disposeView)
-        tab.app?.root?.let { root -> io.execute { root.deleteRecursively() } }
+        tab.snapshot?.let { root -> io.execute { root.deleteRecursively() } }
     }
 
     private fun disposeView(view: View) {
+        webInput?.takeIf { it.view === view }?.let {
+            webInput = null
+            it.callback.onReceiveValue(null)
+        }
         if (view is WebView) webDownloads.detach(view)
         content.removeView(view)
         if (view is WebView) view.destroy()
     }
 
     private class Tab(val id: String, var route: String? = null) {
-        var app: AppPackage? = null
+        var snapshot: File? = null
         var page: View? = null
         @Volatile var closed = false
     }
@@ -418,13 +528,18 @@ class MainActivity : Activity() {
         val installed = catalog.map(AppPackage::id).toSet()
         if (busy || modal != null || ids.size != installed.size || ids.toSet() != installed) return
         order = ids
+        updateAppOrder()
         getPreferences(MODE_PRIVATE).edit().putString("appOrder", JSONArray(order).toString()).apply()
         pushCatalog()
     }
 
-    private fun pushCatalog() {
+    private fun updateAppOrder() {
         val positions = order.withIndex().associate { it.value to it.index }
-        homeView.render(catalog.sortedBy { positions[it.id] ?: Int.MAX_VALUE },
+        orderedApps = catalog.sortedBy { positions[it.id] ?: Int.MAX_VALUE }
+    }
+
+    private fun pushCatalog() {
+        homeView.render(orderedApps,
             tabs.filter { it.page != null }.map(Tab::id).toSet(), busy || modal != null)
         dialogs.render(modal, modalIcon)
     }
@@ -528,8 +643,8 @@ class MainActivity : Activity() {
             val saved = assets.open("website-link.svg").use { packages.addLink(website, it, data, asPwa) }
             saved.id to packages.list()
         }, ::operationFailed) { (id, apps) ->
-            suspendTabs(setOf(id))
             catalog = apps
+            reopenTabs(setOf(id))
             finishOperation()
         }
     }
@@ -564,26 +679,54 @@ class MainActivity : Activity() {
             showModal(app.name, "", packageInfo = app.details())
             return
         }
-        showModal(app.name, "", "导出", extra = "删除", packageInfo = app.details()) { action, _ ->
+        showModal(app.name, "", "导出", extra = if (app.canRename) "改名" else "删除",
+            negative = "删除".takeIf { app.canRename }, packageInfo = app.details()) { action, _ ->
             when (action) {
                 "accept" -> chooseExport(app)
-                "extra" -> showModal("删除「" + app.name + "」", "该应用的标签页会关闭，应用文件和通过 DotStorage 保存的用户数据将被删除。", "删除", destructive = true) { confirm, _ ->
-                    if (confirm == "accept") {
-                        closeTab(app.id)
-                        progress("正在删除应用…")
-                        runIo({
-                            packages.delete(app.id, data)
-                            packages.list()
-                        }, ::operationFailed) { apps ->
-                            order = order.filter { it != app.id }
-                            getPreferences(MODE_PRIVATE).edit().putString("appOrder", JSONArray(order).toString()).apply()
-                            catalog = apps
-                            finishOperation()
-                        }
-                    }
+                "extra" -> if (app.canRename) renameLink(app) else confirmDelete(app)
+                "negative" -> confirmDelete(app)
+            }
+        }
+    }
+
+    private fun confirmDelete(app: AppPackage) {
+        showModal("删除「" + app.name + "」", "该应用的标签页会关闭，应用文件和通过 DotStorage 保存的用户数据将被删除。", "删除", destructive = true) { confirm, _ ->
+            if (confirm == "accept") {
+                progress("正在删除应用…")
+                runIo({ packages.delete(app.id, data) }, ::operationFailed) {
+                    order = order.filter { it != app.id }
+                    getPreferences(MODE_PRIVATE).edit().putString("appOrder", JSONArray(order).toString()).apply()
+                    catalog = catalog.filterNot { it.id == app.id }
+                    closeTab(app.id)
+                    finishOperation()
                 }
             }
         }
+    }
+
+    private fun renameLink(app: AppPackage, input: String = app.name, error: String? = null) {
+        showModal("修改网页链接名称", "", "保存", nameInput = input, inputError = error, submitInput = { value ->
+            val title = try {
+                AppPackage.displayName(value)
+            } catch (invalid: IOException) {
+                renameLink(app, value, invalid.message)
+                null
+            }
+            if (title != null && title != app.name) {
+                progress("正在保存名称…")
+                runIo({ packages.renameLink(app.id, title) }, ::operationFailed) { renamed ->
+                    updateCatalog(renamed)
+                    renderTabs()
+                    finishOperation()
+                }
+            }
+        })
+    }
+
+    private fun updateCatalog(vararg changed: AppPackage) {
+        val byId = catalog.associateBy(AppPackage::id).toMutableMap()
+        changed.forEach { byId[it.id] = it }
+        catalog = byId.values.sortedWith(compareBy(AppPackage::name, AppPackage::id))
     }
 
     private fun showModal(
@@ -593,17 +736,21 @@ class MainActivity : Activity() {
         checkbox: Boolean = false,
         destructive: Boolean = false,
         extra: String? = null,
+        negative: String? = null,
         packageInfo: JSONObject? = null,
         urlInput: String? = null,
+        nameInput: String? = null,
         inputError: String? = null,
         previewIcon: Bitmap? = null,
+        submitInput: ((String) -> Unit)? = null,
         action: (String, Boolean) -> Unit = { _, _ -> }
     ) {
         modal = JSONObject().put("token", ++modalSerial).put("heading", heading).put("detail", detail)
-            .put("accept", accept).put("extra", extra).put("checkbox", checkbox)
+            .put("accept", accept).put("extra", extra).put("negative", negative).put("checkbox", checkbox)
             .put("destructive", destructive).put("packageInfo", packageInfo)
-            .put("urlInput", urlInput).put("inputError", inputError)
+            .put("urlInput", urlInput).put("nameInput", nameInput).put("inputError", inputError)
         modalAction = action
+        modalInputAction = submitInput
         modalIcon = previewIcon
         pushCatalog()
     }
@@ -612,10 +759,13 @@ class MainActivity : Activity() {
         val selected = modal ?: return
         if (selected.optInt("token") != token) return
         val callback = modalAction ?: return
+        val inputAction = modalInputAction
         modal = null
         modalAction = null
+        modalInputAction = null
         modalIcon = null
         if (action == "accept" && selected.has("urlInput")) probeWebsite(input)
+        else if (action == "accept" && inputAction != null) inputAction(input)
         else callback(action, checked)
         pushCatalog()
         nextImport()
@@ -626,14 +776,14 @@ class MainActivity : Activity() {
         busy = true
         modal = JSONObject().put("token", ++modalSerial).put("heading", heading).put("progress", true)
         modalAction = null
+        modalInputAction = null
         modalIcon = null
         pushCatalog()
     }
 
     private fun launchPicker(intent: Intent, code: Int) {
         try {
-            if (currentView === homeView) homeView.resetSearchFocus()
-            requestedTab = null
+            if (showingHome) homeView.resetSearchFocus()
             pickerOpen = true
             busy = true
             @Suppress("DEPRECATION")
@@ -641,8 +791,35 @@ class MainActivity : Activity() {
         }
         catch (_: android.content.ActivityNotFoundException) {
             pickerOpen = false
+            if (code == WEB_INPUT_REQUEST) {
+                val pending = webInput
+                webInput = null
+                pending?.callback?.onReceiveValue(null)
+            }
             operationFailed("设备上没有可用的系统文件选择器。")
         }
+    }
+
+    private fun chooseWebFile(view: WebView, params: FileChooserParams, callback: ValueCallback<Array<Uri>>): Boolean {
+        if (busy || modal != null || pickerOpen || webDownloads.pickerOpen || !content.isShowing(view) ||
+            params.mode !in setOf(FileChooserParams.MODE_OPEN, FileChooserParams.MODE_OPEN_MULTIPLE)) return false
+        val mimeTypes = params.acceptTypes.flatMap { it.split(',') }.mapNotNull { value ->
+            val type = value.trim().lowercase(java.util.Locale.ROOT)
+            when {
+                type.startsWith('.') -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(type.drop(1))
+                '/' in type -> type
+                else -> null
+            }
+        }.distinct()
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType(mimeTypes.singleOrNull() ?: "*/*")
+            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, params.mode == FileChooserParams.MODE_OPEN_MULTIPLE)
+        if (mimeTypes.size > 1 && "*/*" !in mimeTypes) {
+            intent.putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toTypedArray())
+        }
+        webInput = WebInput(view, callback)
+        launchPicker(intent, WEB_INPUT_REQUEST)
+        return true
     }
 
     @Deprecated("Uses the framework document picker without additional dependencies.")
@@ -651,6 +828,19 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, result)
         if (requestCode == WebDownloads.PICKER_REQUEST) {
             webDownloads.pickerResult(resultCode, result)
+            return
+        }
+        if (requestCode == WEB_INPUT_REQUEST) {
+            val pending = webInput
+            webInput = null
+            pickerOpen = false
+            if (pending != null) {
+                val files = FileChooserParams.parseResult(resultCode, result)?.filter {
+                    it.scheme == "content" && DocumentsContract.isDocumentUri(this, it)
+                }?.distinct()?.toTypedArray()
+                pending.callback.onReceiveValue(files?.takeIf { it.isNotEmpty() })
+            }
+            finishOperation()
             return
         }
         if (requestCode !in setOf(IMPORT_REQUEST, EXPORT_REQUEST, RESTORE_REQUEST, EXTERNAL_IMPORT_REQUEST)) return
@@ -680,7 +870,7 @@ class MainActivity : Activity() {
     }
 
     private fun enqueue(uri: Uri, source: ImportSource) {
-        imports.addLast(Incoming(uri, source))
+        imports.addLast(Incoming.Document(uri, source))
         nextImport()
     }
 
@@ -689,21 +879,25 @@ class MainActivity : Activity() {
         if (imports.isEmpty()) {
             if (importLinkPending) {
                 importLinkPending = false
-                if (currentApp != null || requestedTab != null) selectTab(null)
                 chooseImport(ImportSource.EXTERNAL)
             }
             return
         }
-        val incoming = imports.removeFirst()
-        if (currentApp != null || requestedTab != null) selectTab(null)
-        progress("正在检查导入文件…")
-        runIo({ openIncoming(incoming).use { backups.inspect(it, incoming.source == ImportSource.RESTORE) } },
-            ::operationFailed, BackupStore.Import::close) { preview ->
-            pendingImport = preview
-            when (preview) {
-                is BackupStore.Install -> confirmInstall(preview)
-                is BackupStore.Restore -> confirmRestore(preview)
+        when (val incoming = imports.removeFirst()) {
+            is Incoming.Download -> presentImport(incoming.preview)
+            is Incoming.Document -> {
+                progress("正在检查导入文件…")
+                runIo({ openIncoming(incoming).use { backups.inspect(it, incoming.source == ImportSource.RESTORE) } },
+                    ::operationFailed, BackupStore.Import::close, ::presentImport)
             }
+        }
+    }
+
+    private fun presentImport(preview: BackupStore.Import) {
+        pendingImport = preview
+        when (preview) {
+            is BackupStore.Install -> confirmInstall(preview)
+            is BackupStore.Restore -> confirmRestore(preview)
         }
     }
 
@@ -728,14 +922,9 @@ class MainActivity : Activity() {
             if (choice == "accept") {
                 pendingImport = null
                 progress("正在" + action + "网页应用…")
-                val restart = if (current == null) emptyList() else suspendTabs(setOf(app.id))
-                runIo({
-                    preview.use { packages.install(it.pending, data) }
-                    packages.list()
-                }, ::operationFailed) { apps ->
-                    catalog = apps
-                    restart.forEach { it.route = null }
-                    if (restart.isNotEmpty()) saveTabs()
+                runIo({ preview.use { packages.install(it.pending, data) } }, ::operationFailed) { installed ->
+                    updateCatalog(installed)
+                    reopenTabs(setOf(installed.id))
                     finishOperation()
                 }
             }
@@ -759,14 +948,13 @@ class MainActivity : Activity() {
                 pendingImport = null
                 progress("正在恢复备份…")
                 val restoredIds = preview.apps.map { it.app.id }.toSet()
-                val restart = suspendTabs(restoredIds + preview.values.keys().asSequence().toSet())
+                val restart = restoredIds + preview.values.keys().asSequence().toSet()
                 runIo({
                     preview.use { packages.restore(it.apps, data, it.values) }
                     packages.list()
                 }, ::operationFailed) { apps ->
                     catalog = apps
-                    restart.filter { it.id in restoredIds }.forEach { it.route = null }
-                    if (restart.isNotEmpty()) saveTabs()
+                    reopenTabs(restart, restoredIds)
                     finishOperation()
                 }
             }
@@ -790,6 +978,7 @@ class MainActivity : Activity() {
         busy = false
         modal = null
         modalAction = null
+        modalInputAction = null
         modalIcon = null
         pushCatalog()
         loadNextTab()
@@ -797,10 +986,14 @@ class MainActivity : Activity() {
     }
 
     private enum class ImportSource { LOCAL, EXTERNAL, RESTORE }
+    private class WebInput(val view: WebView, val callback: ValueCallback<Array<Uri>>)
 
-    private data class Incoming(val uri: Uri, val source: ImportSource)
+    private sealed interface Incoming {
+        data class Document(val uri: Uri, val source: ImportSource) : Incoming
+        data class Download(val preview: BackupStore.Install) : Incoming
+    }
 
-    private fun openIncoming(incoming: Incoming): InputStream {
+    private fun openIncoming(incoming: Incoming.Document): InputStream {
         val uri = incoming.uri
         if (incoming.source != ImportSource.EXTERNAL) return open(uri)
         val displayName = try {
@@ -866,5 +1059,6 @@ class MainActivity : Activity() {
         private const val EXPORT_REQUEST = 102
         private const val RESTORE_REQUEST = 103
         private const val EXTERNAL_IMPORT_REQUEST = 105
+        private const val WEB_INPUT_REQUEST = 106
     }
 }

@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.webkit.MimeTypeMap
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -31,10 +32,11 @@ internal class OfflineWeb(
     private val onCrash: () -> Unit,
     private val onRoute: (String) -> Unit = {},
     private val downloads: WebDownloads? = null,
-    private val onDownloadUnavailable: () -> Unit = {}
+    private val onDownloadUnavailable: () -> Unit = {},
+    private val onChooseFile: (WebView, WebChromeClient.FileChooserParams, ValueCallback<Array<Uri>>) -> Boolean
 ) {
-    private val host = appHost(app.id)
     private val externalStart = app.link
+    private val host = if (externalStart == null) appHost(app.id) else ""
     private val origin = "https://" + host
     private val appPolicy = "default-src 'self' https: http:; " +
         "script-src 'self' https: http: 'unsafe-inline' 'wasm-unsafe-eval'; " +
@@ -47,6 +49,7 @@ internal class OfflineWeb(
     }
     private var exportAtDocumentStart = false
     private var exportBridge = false
+    private var navigation = 0
 
     val view = WebView(context).apply {
         setBackgroundColor(context.role(MaterialR.attr.colorSurface))
@@ -60,19 +63,27 @@ internal class OfflineWeb(
         settings.loadWithOverviewMode = true
         settings.builtInZoomControls = true
         settings.displayZoomControls = false
-        webChromeClient = WebChromeClient()
-        webViewClient = object : WebViewClient() {
+        webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView,
+                filePathCallback: ValueCallback<Array<Uri>>,
+                fileChooserParams: FileChooserParams
+            ): Boolean {
+                val page = navigation
+                return onChooseFile(webView, fileChooserParams) { files ->
+                    filePathCallback.onReceiveValue(files.takeIf { navigation == page })
+                }
+            }
+        }
+        webViewClient = if (externalStart != null) NetworkClient() else object : NetworkClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
                 !accepts(request.url) && !isNetworkUrl(request.url)
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                if (accepts(request.url)) return serve(request)
-                if (request.url.scheme in setOf("data", "blob") || isNetworkUrl(request.url)) return null
+                val uri = request.url
+                if (accepts(uri)) return serve(request)
+                if (uri.scheme == "data" || uri.scheme == "blob" || isNetworkUrl(uri)) return null
                 return error(403, "Forbidden")
-            }
-
-            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
-                downloads?.detach(view)
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
@@ -86,11 +97,6 @@ internal class OfflineWeb(
                     val uri = Uri.parse(url)
                     if (accepts(uri)) onRoute(url)
                 }
-            }
-
-            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                onCrash()
-                return true
             }
         }
 
@@ -126,6 +132,21 @@ internal class OfflineWeb(
                     onDownloadUnavailable()
                 }
             }
+        }
+    }
+
+    private open inner class NetworkClient : WebViewClient() {
+        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+            !isNetworkUrl(request.url)
+
+        override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+            navigation++
+            downloads?.detach(view)
+        }
+
+        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+            onCrash()
+            return true
         }
     }
 

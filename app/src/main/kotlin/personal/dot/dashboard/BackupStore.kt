@@ -79,8 +79,7 @@ internal class BackupStore(private val packages: PackageStore, private val data:
                     return inspectBackup(zip)
                 }
             }
-            if (temporary.length() > 128L * Formats.MIB) throw IOException("网页应用包超过大小限制")
-            return Install(temporary.inputStream().use(packages::prepare))
+            return Install(packages.prepare(temporary))
         }
         catch (e: ZipException) {
             throw IOException("文件不是有效的 Dot 网页应用包或备份。", e)

@@ -32,7 +32,9 @@ internal class BuiltInApps(
             }
         }
     )
-    val entries: List<AppPackage> = registration.map(Entry::app)
+    val entries: List<AppPackage> = registration.map(Entry::app) +
+        AppPackage.native("dot.builtin.chatgpt", "ChatGPT", host.longVersionCode.toInt(), "chatgpt-icon.png")
+            .copy(link = "https://chatgpt.com/")
     val restoreTabs: Boolean get() = preferences.getBoolean(RESTORE_TABS, true)
 
     fun createPage(id: String): View = registration.first { it.app.id == id }.create()

@@ -84,21 +84,24 @@ internal class ConsoleDialogs(
                 })
             }
         }
-        if (model.has("urlInput")) {
-            input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            input.imeOptions = EditorInfo.IME_ACTION_GO
+        val urlInput = model.has("urlInput")
+        if (urlInput || model.has("nameInput")) {
+            input.inputType = InputType.TYPE_CLASS_TEXT or (if (urlInput) InputType.TYPE_TEXT_VARIATION_URI else 0)
+            val imeAction = if (urlInput) EditorInfo.IME_ACTION_GO else EditorInfo.IME_ACTION_DONE
+            input.imeOptions = imeAction
             input.setSingleLine()
-            input.setText(model.optString("urlInput"))
+            input.setText(model.optString(if (urlInput) "urlInput" else "nameInput"))
+            if (!urlInput && !model.has("inputError")) input.selectAll()
             input.setOnEditorActionListener { _, action, _ ->
-                if (action != EditorInfo.IME_ACTION_GO) false else {
+                if (action != imeAction) false else {
                     submit("accept")
                     true
                 }
             }
             body.addView(TextInputLayout(context).apply {
-                hint = "网页链接"
+                hint = if (urlInput) "网页链接" else "应用名称"
                 boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_OUTLINE
-                placeholderText = "https://example.com/"
+                if (urlInput) placeholderText = "https://example.com/"
                 addView(input)
                 if (model.has("inputError")) error = model.optString("inputError")
             })
@@ -114,6 +117,7 @@ internal class ConsoleDialogs(
             .setOnCancelListener { submit("cancel") }
         if (!progress && model.has("accept")) builder.setPositiveButton(model.optString("accept"), null)
         if (!progress && model.has("extra")) builder.setNeutralButton(model.optString("extra"), null)
+        if (!progress && model.has("negative")) builder.setNegativeButton(model.optString("negative"), null)
         val dialog = builder.create()
         // Keep the activity in control of the system bars until the dialog's flags are applied.
         val window = dialog.window
@@ -130,11 +134,15 @@ internal class ConsoleDialogs(
         current = dialog
         dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener { submit("accept") }
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener { submit("extra") }
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setOnClickListener { submit("negative") }
         if (model.optBoolean("destructive")) {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setTextColor(context.role(android.R.attr.colorError))
         }
         if (model.optString("extra") == "删除") {
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setTextColor(context.role(android.R.attr.colorError))
+        }
+        if (model.optString("negative") == "删除") {
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setTextColor(context.role(android.R.attr.colorError))
         }
     }
 

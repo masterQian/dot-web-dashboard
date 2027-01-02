@@ -14,6 +14,7 @@ import java.nio.charset.CodingErrorAction
 
 internal object Formats {
     const val EXTENSION = ".destiny"
+    const val MAX_APP_ARCHIVE = 128L * 1024 * 1024
     const val MIME_TYPE = "application/vnd.dotconsole.destiny"
     const val ALTERNATE_MIME_TYPE = "application/x-destiny"
     const val MANIFEST = "dot-app.json"
