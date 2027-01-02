@@ -1,0 +1,7 @@
+{
+  "identifier": "console",
+  "description": "只允许本地控制台界面操作宿主",
+  "local": true,
+  "webviews": ["console"],
+  "permissions": ["core:event:default", "allow-console", "allow-layout", "allow-read-icon"]
+}

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Dot 控制台",
+  "version": "1.0.6",
+  "identifier": "personal.dot.dashboard",
+  "build": { "frontendDist": "../ui" },
+  "app": {
+    "windows": [],
+    "withGlobalTauri": true,
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self'; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico"],
+    "fileAssociations": [
+      { "ext": ["destiny"], "name": "Dot 网页应用包", "mimeType": "application/vnd.dotconsole.destiny" }
+    ],
+    "windows": { "webviewInstallMode": { "type": "skip" } }
+  }
+}
